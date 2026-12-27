@@ -4,7 +4,7 @@
 
 **Solo developers, indie hackers, and self-hosters** who back up SQLite databases (`cp app.db` or scheduled sync scripts) to cloud storage like Box and assume that a fresh timestamp, matching byte size, and `PRAGMA integrity_check = ok` mean their data can be restored.
 
-When SQLite runs in WAL mode with an active reader or uncheckpointed write-ahead log, copying `app.db` uploads a valid `8,192 B` file whose header and B-tree pass `PRAGMA integrity_check = ok` — while silently losing months of committed rows still sitting in `app.db-wal`.
+When SQLite runs in WAL mode with an active reader or uncheckpointed write-ahead log, copying `app.db` uploads a valid `8,192 B` file whose header and B-tree pass `PRAGMA integrity_check = ok` — while silently losing newly committed rows still sitting in `app.db-wal` (in the synthetic demo, Row 42 is missing, leaving the backup 89 days behind).
 
 ## What Row 42 Does
 
