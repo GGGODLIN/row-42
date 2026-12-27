@@ -75,13 +75,6 @@ def _require_bool(payload: dict[str, Any], key: str) -> bool:
     return value
 
 
-def _require_str(payload: dict[str, Any], key: str) -> str:
-    value = payload[key]
-    if not isinstance(value, str):
-        raise DrillContractError(f"field {key!r} must be str")
-    return value
-
-
 def _validate_iso_date(value: Any, key: str) -> str:
     if not isinstance(value, str):
         raise DrillContractError(f"field {key!r} must be ISO date string")
@@ -128,16 +121,20 @@ def parse_drill_response(
     if not _is_exact_int(schema_version) or schema_version != SCHEMA_VERSION:
         raise DrillContractError(f"unsupported schema_version: {schema_version!r}")
 
-    run_id = _require_str(payload, "run_id")
-    if not RUN_ID_RE.fullmatch(run_id):
+    run_id = payload["run_id"]
+    if not isinstance(run_id, str) or not RUN_ID_RE.fullmatch(run_id):
         raise DrillContractError("invalid run_id format")
     if expected_run_id is not None and run_id != expected_run_id:
         raise DrillContractError("run_id mismatch")
 
     integrity_ok = _require_bool(payload, "integrity_ok")
-    integrity_detail = _require_str(payload, "integrity_detail")
+    integrity_detail = payload["integrity_detail"]
+    if not isinstance(integrity_detail, str):
+        raise DrillContractError("field 'integrity_detail' must be str")
     egress_blocked = _require_bool(payload, "egress_blocked")
-    egress_probe_error = _require_str(payload, "egress_probe_error")
+    egress_probe_error = payload["egress_probe_error"]
+    if not isinstance(egress_probe_error, str):
+        raise DrillContractError("field 'egress_probe_error' must be str")
     policy_immutable_403 = _require_bool(payload, "policy_immutable_403")
 
     duration_ms = payload["duration_ms"]

@@ -351,9 +351,24 @@ def _p2_oracle(
 ) -> dict[str, bool]:
     """Independent oracle for P2 (Public Receipt & Status PII/Secret Allowlist)."""
     serialized = json.dumps({"r": public_receipt, "s": public_status})
+    timings = public_receipt.get("stage_timings_ms")
+    gw = public_receipt.get("gateway_summary")
+    reach = public_receipt.get("drill_reachability")
+    sched = public_status.get("schedule")
+    nested_keys_allowed = (
+        isinstance(timings, dict)
+        and set(timings.keys()).issubset({"download_ms", "drill_ms", "upload_ms", "total_ms"})
+        and isinstance(gw, dict)
+        and set(gw.keys()).issubset({"http_status", "attribution"})
+        and isinstance(reach, dict)
+        and set(reach.keys()).issubset({"dns_ok", "tcp_ok", "health_ok", "connect_ms"})
+        and isinstance(sched, dict)
+        and set(sched.keys()).issubset({"next_run_at", "last_attempt_at", "last_success_at"})
+    )
     return {
         "receipt_keys_allowed": set(public_receipt.keys()).issubset(PUBLIC_RECEIPT_KEYS),
         "status_keys_allowed": set(public_status.keys()).issubset(PUBLIC_STATUS_KEYS),
+        "nested_keys_allowed": nested_keys_allowed,
         "zero_leaks": all(sub not in serialized for sub in forbidden_substrings),
     }
 
@@ -362,6 +377,7 @@ def _p3_step_oracle(
     run_row: dict[str, object] | None,
     prev_terminal: str | None,
     trigger_source: str,
+    expected_verdict: str | None = None,
 ) -> dict[str, bool]:
     """Independent per-step oracle for P3 (Lifecycle & Idempotent Upload State Machine)."""
     row_exists = run_row is not None
@@ -397,7 +413,12 @@ def _p3_step_oracle(
 
     upload_fail_preserves_verdict = (
         status != "completed_upload_failed"
-        or (run_row["verdict"] is not None and filename is None and upload_status == "failed")
+        or (
+            run_row["verdict"] is not None
+            and (expected_verdict is None or run_row["verdict"] == expected_verdict)
+            and filename is None
+            and upload_status == "failed"
+        )
     )
     return {
         "row_exists": True,
@@ -528,6 +549,11 @@ class Ticket03PropertyAndCalibrationTests(unittest.TestCase):
         )
         self.assertFalse(_p2_oracle({**clean_rec, "unexpected_key": 1}, clean_st, ["tok"])["receipt_keys_allowed"])
         self.assertFalse(_p2_oracle(clean_rec, {**clean_st, "extra_status": 1}, ["tok"])["status_keys_allowed"])
+        self.assertFalse(
+            _p2_oracle({**clean_rec, "gateway_summary": {"http_status": 200, "raw_url": "x"}}, clean_st, ["tok"])[
+                "nested_keys_allowed"
+            ]
+        )
         self.assertFalse(_p2_oracle({**clean_rec, "run_id": "leak_tok_99"}, clean_st, ["leak_tok_99"])["zero_leaks"])
 
     def test_p3_shape1_state_machine_pbt_bounded_v1_and_replay(self) -> None:
@@ -620,7 +646,7 @@ class Ticket03PropertyAndCalibrationTests(unittest.TestCase):
                             witnesses["blocked_transitions"] += 1
 
                         row = ledger.get_run(run_id)
-                        checks = _p3_step_oracle(row, prev_terminal, trigger)
+                        checks = _p3_step_oracle(row, prev_terminal, trigger, expected_verdict=vres.verdict)
                         self.assertTrue(
                             all(checks.values()),
                             f"P3 failed seq={seq_idx} trigger={trigger} act={act}: row={row} checks={checks}",
@@ -673,7 +699,9 @@ class Ticket03PropertyAndCalibrationTests(unittest.TestCase):
         bad_name = {"run_id": "r1", "lifecycle_status": "completed", "upload_status": "uploaded", "receipt_filename": "wrong.json", "verdict": "PASS"}
         self.assertFalse(_p3_step_oracle(bad_name, None, "owner")["receipt_filename_valid"])
         lost_verdict = {"run_id": "r1", "lifecycle_status": "completed_upload_failed", "upload_status": "failed", "receipt_filename": None, "verdict": None}
-        self.assertFalse(_p3_step_oracle(lost_verdict, None, "owner")["upload_fail_preserves_verdict"])
+        self.assertFalse(_p3_step_oracle(lost_verdict, None, "owner", expected_verdict="STALE_DATA_LOSS")["upload_fail_preserves_verdict"])
+        mutated_verdict = {"run_id": "r1", "lifecycle_status": "completed_upload_failed", "upload_status": "failed", "receipt_filename": None, "verdict": "PASS"}
+        self.assertFalse(_p3_step_oracle(mutated_verdict, None, "owner", expected_verdict="STALE_DATA_LOSS")["upload_fail_preserves_verdict"])
 
         # Role 3: Pinned concrete counterexample replay (anonymous upload + post-terminal fail)
         with tempfile.TemporaryDirectory() as tmp:
