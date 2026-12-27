@@ -19,8 +19,9 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from row42 import SCHEMA_VERSION
-
+SCHEMA_VERSION = 1
+MAX_TIMEOUT_SECONDS = 15.0
+MAX_ALLOWED_PAYLOAD_BYTES = 2 * 1024 * 1024
 RUN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 
@@ -29,12 +30,18 @@ class DrillServerConfig:
     host: str = "0.0.0.0"
     port: int = 8081
     work_root: Path = Path("/tmp/row42-drill")
-    timeout_seconds: float = 15.0
-    max_payload_bytes: int = 2 * 1024 * 1024
+    timeout_seconds: float = MAX_TIMEOUT_SECONDS
+    max_payload_bytes: int = MAX_ALLOWED_PAYLOAD_BYTES
     egress_probe_host: str = "example.com"
     egress_probe_port: int = 443
     policy_probe_cmd: list[str] | None = None
     worker_cmd_override: list[str] | None = None
+
+    def __post_init__(self) -> None:
+        if not (0 < self.timeout_seconds <= MAX_TIMEOUT_SECONDS):
+            raise ValueError(f"timeout_seconds must be in (0, {MAX_TIMEOUT_SECONDS}]")
+        if not (0 < self.max_payload_bytes <= MAX_ALLOWED_PAYLOAD_BYTES):
+            raise ValueError(f"max_payload_bytes must be in (0, {MAX_ALLOWED_PAYLOAD_BYTES}]")
 
 
 def _inspect_sqlite_file(db_path: Path) -> dict[str, Any]:
@@ -235,7 +242,8 @@ def _execute_isolated_drill(
 
         return 200, observations
     finally:
-        if proc is not None and proc.poll() is None:
+        if proc is not None:
+            # Always reap the entire process group even if the leader exited while a grandchild lingered.
             _terminate_process_group(proc)
         shutil.rmtree(run_dir, ignore_errors=True)
 

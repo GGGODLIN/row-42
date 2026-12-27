@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import datetime as dt
-import hashlib
 import json
 import shutil
 import sqlite3
@@ -11,8 +10,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from row42 import SCHEMA_VERSION
-
+SCHEMA_VERSION = 1
 EXPECTED_ROW_COUNT = 42
 EXPECTED_MAX_ID = 42
 EXPECTED_NEWEST_DATE = "2026-12-26"
@@ -44,10 +42,6 @@ FIXTURE_SPECS: dict[str, dict[str, str]] = {
         ),
     },
 }
-
-
-def _sha1_hex(path: Path) -> str:
-    return hashlib.sha1(path.read_bytes()).hexdigest()
 
 
 def _seed_entries(conn: sqlite3.Connection) -> None:
@@ -146,7 +140,6 @@ def generate_fixtures(out_dir: Path) -> dict[str, Any]:
             "label": spec["label"],
             "description": spec["description"],
             "size_bytes": path.stat().st_size,
-            "sha1": _sha1_hex(path),
             "freshness_reference": dict(freshness_ref),
         }
 
