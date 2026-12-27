@@ -33,10 +33,24 @@ All results below are real measurements captured on **2026-12-27 UTC** across li
 | `corrupt_truncated.db` (truncated transfer) | 4,096 B | Fails `PRAGMA` (`malformed`) | **`CORRUPT`** — halted on `PRAGMA integrity_check` failure | `run_af5523e68634` (owner, `1,561 ms`, Box receipt uploaded) |
 
 Every live run above recorded:
-- `keyless_env_token_count: 0` (zero Box credentials in process environment)
+- `keyless_env_token_count: 0` (zero Box credentials in `row42-keeper` or `row42-drill` process environment)
 - `egress_blocked: true` (`row42-drill` cannot resolve external DNS or open outbound sockets)
 - `policy_immutable_403: true` (`sprite-env policy network delete` inside `row42-drill` refused with `403 network_policy_read_only`)
-- Live `POST /api/delete-check` (recorded on all 3 owner runs) returned `delete_protection_status: "PROTECTED"` (`DELETE /2.0/files/{id}` through Box Connector refused with `HTTP 403 {"error":"endpoint is not supported by the Box connector"}`); headless weekly cron runs (`run_d72964724006`) leave `delete_protection_status: null` unless probed via the API.
+- Live `POST /api/delete-check` returned `delete_protection_status: "PROTECTED"` (`DELETE /2.0/files/{id}` through Box Connector refused with `HTTP 403 {"error":"endpoint is not supported by the Box connector"}`, audited in SQLite `delete_checks` with `request_id` and `attribution: "gateway_policy"`).
+
+---
+
+## Live Walkthrough Screenshots
+
+| Catching Silent WAL Data Loss (`STALE_DATA_LOSS`) | Verified Online `.backup` Restore (`PASS`) |
+|---|---|
+| ![Hero verdict catching missing Row 42](https://raw.githubusercontent.com/GGGODLIN/row-42/main/docs/screenshots/01-hero-stale-data-loss.png) | ![Live healthy backup restore drill](https://raw.githubusercontent.com/GGGODLIN/row-42/main/docs/screenshots/02-live-pass-drill.png) |
+| *Above-the-fold verdict: Box upload ✓ and `PRAGMA integrity_check = ok` ✓, yet isolated restore catches Row 42 missing (89 days behind).* | *Interactive public click runs a real keyless Box read and no-net restore (`42/42` rows, 0 Box writes) while preserving the last verified Box receipt.* |
+
+| Live Two-Sprite Security Boundary Proofs | Logged-Out Box View-Only Receipts Folder |
+|---|---|
+| ![Two-Sprite security boundary proofs](https://raw.githubusercontent.com/GGGODLIN/row-42/main/docs/screenshots/03-security-boundary-proofs.png) | ![Public View-Only Box receipts folder](https://raw.githubusercontent.com/GGGODLIN/row-42/main/docs/screenshots/04-box-view-only-receipts.png) |
+| *Live `DELETE` probe returns `PROTECTED · HTTP 403 (gateway_policy)` alongside `EGRESS LOCKED` (`DENY *`, `403 network_policy_read_only`) and `0 RAW TOKENS`.* | *Judges can inspect scrubbed `receipt-run_*.json` files uploaded by `row42-keeper` directly in Box without logging in.* |
 
 ---
 
