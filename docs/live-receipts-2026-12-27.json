@@ -1,0 +1,169 @@
+{
+  "box_receipts_folder_url": "https://app.box.com/s/5j4oi9y8y5zerjdr1qpdaoissijqqv4d",
+  "captured_date_utc": "2026-12-27",
+  "historical_capture_note": "Timestamped live-run receipts captured from deployed Fly.io Sprites 2 (row42-keeper + row42-drill) and Box Sprites Connector on 2026-12-27 UTC. Preserved as a permanent fallback archive.",
+  "live_demo_url": "https://row42-keeper-canis.sprites.app/",
+  "runs": [
+    {
+      "captured_at": "2026-12-27T05:49:25Z",
+      "delete_protection_status": "PROTECTED",
+      "drill_reachability": {
+        "connect_ms": 0,
+        "dns_ok": true,
+        "health_ok": true,
+        "tcp_ok": true
+      },
+      "egress_blocked": true,
+      "error_stage": null,
+      "execution_mode": "LIVE_BOX_RECEIPT_UPLOADED",
+      "expected_newest_date": "2026-12-26",
+      "expected_row_count": 42,
+      "fixture_id": "healthy_backup",
+      "gateway_summary": {
+        "attribution": "box_upstream",
+        "http_status": 201
+      },
+      "integrity_ok": true,
+      "keyless_env_token_count": 0,
+      "lag_days": 0,
+      "lifecycle_status": "completed",
+      "missing_rows": 0,
+      "newest_row_date": "2026-12-26",
+      "policy_immutable_403": true,
+      "receipt_filename": "receipt-run_09e0617a20f3.json",
+      "row_count": 42,
+      "run_id": "run_09e0617a20f3",
+      "schema_version": 1,
+      "stage_timings_ms": {
+        "download_ms": 662,
+        "drill_ms": 1294,
+        "total_ms": 2925,
+        "upload_ms": 963
+      },
+      "trigger_source": "owner",
+      "upload_status": "uploaded",
+      "verdict": "PASS"
+    },
+    {
+      "captured_at": "2026-12-27T05:49:29Z",
+      "delete_protection_status": "PROTECTED",
+      "drill_reachability": {
+        "connect_ms": 0,
+        "dns_ok": true,
+        "health_ok": true,
+        "tcp_ok": true
+      },
+      "egress_blocked": true,
+      "error_stage": null,
+      "execution_mode": "LIVE_BOX_RECEIPT_UPLOADED",
+      "expected_newest_date": "2026-12-26",
+      "expected_row_count": 42,
+      "fixture_id": "corrupt_truncated",
+      "gateway_summary": {
+        "attribution": "box_upstream",
+        "http_status": 201
+      },
+      "integrity_ok": false,
+      "keyless_env_token_count": 0,
+      "lag_days": null,
+      "lifecycle_status": "completed",
+      "missing_rows": null,
+      "newest_row_date": null,
+      "policy_immutable_403": true,
+      "receipt_filename": "receipt-run_af5523e68634.json",
+      "row_count": null,
+      "run_id": "run_af5523e68634",
+      "schema_version": 1,
+      "stage_timings_ms": {
+        "download_ms": 681,
+        "drill_ms": 103,
+        "total_ms": 1561,
+        "upload_ms": 771
+      },
+      "trigger_source": "owner",
+      "upload_status": "uploaded",
+      "verdict": "CORRUPT"
+    },
+    {
+      "captured_at": "2026-12-27T05:49:31Z",
+      "delete_protection_status": "PROTECTED",
+      "drill_reachability": {
+        "connect_ms": 0,
+        "dns_ok": true,
+        "health_ok": true,
+        "tcp_ok": true
+      },
+      "egress_blocked": true,
+      "error_stage": null,
+      "execution_mode": "LIVE_BOX_RECEIPT_UPLOADED",
+      "expected_newest_date": "2026-12-26",
+      "expected_row_count": 42,
+      "fixture_id": "ghost_wal_cp",
+      "gateway_summary": {
+        "attribution": "box_upstream",
+        "http_status": 201
+      },
+      "integrity_ok": true,
+      "keyless_env_token_count": 0,
+      "lag_days": 89,
+      "lifecycle_status": "completed",
+      "missing_rows": 1,
+      "newest_row_date": "2026-09-28",
+      "policy_immutable_403": true,
+      "receipt_filename": "receipt-run_8735a2ca466d.json",
+      "row_count": 41,
+      "run_id": "run_8735a2ca466d",
+      "schema_version": 1,
+      "stage_timings_ms": {
+        "download_ms": 706,
+        "drill_ms": 104,
+        "total_ms": 1687,
+        "upload_ms": 872
+      },
+      "trigger_source": "owner",
+      "upload_status": "uploaded",
+      "verdict": "STALE_DATA_LOSS"
+    },
+    {
+      "captured_at": "2026-12-27T05:50:35Z",
+      "delete_protection_status": null,
+      "drill_reachability": {
+        "connect_ms": 0,
+        "dns_ok": true,
+        "health_ok": true,
+        "tcp_ok": true
+      },
+      "egress_blocked": true,
+      "error_stage": null,
+      "execution_mode": "LIVE_BOX_RECEIPT_UPLOADED",
+      "expected_newest_date": "2026-12-26",
+      "expected_row_count": 42,
+      "fixture_id": "ghost_wal_cp",
+      "gateway_summary": {
+        "attribution": "box_upstream",
+        "http_status": 201
+      },
+      "integrity_ok": true,
+      "keyless_env_token_count": 0,
+      "lag_days": 89,
+      "lifecycle_status": "completed",
+      "missing_rows": 1,
+      "newest_row_date": "2026-09-28",
+      "policy_immutable_403": true,
+      "receipt_filename": "receipt-run_d72964724006.json",
+      "row_count": 41,
+      "run_id": "run_d72964724006",
+      "schema_version": 1,
+      "stage_timings_ms": {
+        "download_ms": 824,
+        "drill_ms": 1706,
+        "total_ms": 3366,
+        "upload_ms": 830
+      },
+      "trigger_source": "cron",
+      "upload_status": "uploaded",
+      "verdict": "STALE_DATA_LOSS"
+    }
+  ],
+  "schema_version": 1
+}

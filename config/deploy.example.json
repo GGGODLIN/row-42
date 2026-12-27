@@ -1,0 +1,44 @@
+{
+  "host": "0.0.0.0",
+  "port": 8080,
+  "db_path": "/var/lib/row42/keeper.db",
+  "static_dir": "/srv/row42/web",
+  "drill_url": "http://drill-api--row42-drill.sprite.internal",
+  "gateway_list_url": "http://sprite.internal/v1/gateway/list",
+  "box_receipts_folder_id": "<BOX_RECEIPTS_FOLDER_ID>",
+  "box_receipts_folder_url": "https://app.box.com/s/<BOX_VIEW_ONLY_SHARE_ID>",
+  "rate_limit_per_min": 6,
+  "next_run_at": "2027-01-03T17:00:00Z",
+  "fixtures": {
+    "ghost_wal_cp": {
+      "box_file_id": "<BOX_GHOST_WAL_FILE_ID>",
+      "label": "Ghost WAL Copy (cp app.db)",
+      "description": "Copied with cp during WAL mode while a reader held a snapshot: 8,192 B, fresh mtime, PRAGMA integrity_check = ok, yet silently missing Row 42.",
+      "freshness_reference": {
+        "expected_row_count": 42,
+        "expected_max_id": 42,
+        "expected_newest_date": "2026-12-26"
+      }
+    },
+    "healthy_backup": {
+      "box_file_id": "<BOX_HEALTHY_BACKUP_FILE_ID>",
+      "label": "Healthy SQLite Backup (.backup)",
+      "description": "Captured via SQLite online backup API: 8,192 B, PRAGMA integrity_check = ok, all 42 committed rows through 2026-12-26 intact.",
+      "freshness_reference": {
+        "expected_row_count": 42,
+        "expected_max_id": 42,
+        "expected_newest_date": "2026-12-26"
+      }
+    },
+    "corrupt_truncated": {
+      "box_file_id": "<BOX_CORRUPT_TRUNCATED_FILE_ID>",
+      "label": "Truncated SQLite Backup (Interrupted Transfer)",
+      "description": "Truncated mid-transfer to 4,096 B: fails PRAGMA integrity_check immediately.",
+      "freshness_reference": {
+        "expected_row_count": 42,
+        "expected_max_id": 42,
+        "expected_newest_date": "2026-12-26"
+      }
+    }
+  }
+}
