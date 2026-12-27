@@ -11,23 +11,11 @@ GRANT_ID="${ROW42_GRANT_ID:-keeper-to-drill}"
 AUTOMATION_NAME="${ROW42_AUTOMATION_NAME:-weekly-restore-drill}"
 DRY_RUN=false
 
-usage() {
-  cat <<'EOF'
-Usage: scripts/teardown.sh --org <fly-org> [--dry-run]
-
-Options:
-  --org <slug>   Fly.io organization slug (or FLY_ORG env var)
-  --dry-run      Enumerate exact rollback steps without mutating live resources
-  -h, --help     Show this help
-EOF
-}
-
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --org) FLY_ORG="$2"; shift 2 ;;
     --dry-run) DRY_RUN=true; shift ;;
-    -h|--help) usage; exit 0 ;;
-    *) echo "Unknown argument: $1" >&2; usage >&2; exit 2 ;;
+    *) echo "Usage: scripts/teardown.sh --org <fly-org> [--dry-run]" >&2; exit 2 ;;
   esac
 done
 
@@ -36,7 +24,6 @@ if [[ -z "$FLY_ORG" ]]; then
     FLY_ORG="<FLY_ORG>"
   else
     echo "Error: --org (or FLY_ORG) is required for live teardown." >&2
-    usage >&2
     exit 2
   fi
 fi

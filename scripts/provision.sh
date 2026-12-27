@@ -19,33 +19,18 @@ REMOTE_APP_DIR="/srv/row42"
 REMOTE_DATA_DIR="/var/lib/row42"
 MAKE_PUBLIC=true
 
-usage() {
-  cat <<'EOF'
-Usage: scripts/provision.sh --org <fly-org> --config <deploy-json> [options]
-
-Options:
-  --org <slug>            Fly.io organization slug (or FLY_ORG env var)
-  --config <path>         Path to runtime deploy JSON (copy from config/deploy.example.json)
-  --spend-limit <usd>     Per-Sprite monthly spend limit in USD (default: 0.45)
-  --private-keeper        Keep row42-keeper URL private (default: --url-auth public)
-  -h, --help              Show this help
-EOF
-}
-
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --org) FLY_ORG="$2"; shift 2 ;;
     --config) CONFIG_PATH="$2"; shift 2 ;;
     --spend-limit) SPEND_LIMIT_USD="$2"; shift 2 ;;
     --private-keeper) MAKE_PUBLIC=false; shift ;;
-    -h|--help) usage; exit 0 ;;
-    *) echo "Unknown argument: $1" >&2; usage >&2; exit 2 ;;
+    *) echo "Usage: scripts/provision.sh --org <fly-org> --config <deploy-json> [--spend-limit <usd>] [--private-keeper]" >&2; exit 2 ;;
   esac
 done
 
 if [[ -z "$FLY_ORG" || -z "$CONFIG_PATH" ]]; then
   echo "Error: --org and --config are required." >&2
-  usage >&2
   exit 2
 fi
 
