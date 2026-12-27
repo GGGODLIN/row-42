@@ -36,14 +36,20 @@ Every live run above recorded:
 - `keyless_env_token_count: 0` (zero Box credentials in `row42-keeper` or `row42-drill` process environment)
 - `egress_blocked: true` (`row42-drill` cannot resolve external DNS or open outbound sockets)
 - `policy_immutable_403: true` (`sprite-env policy network delete` inside `row42-drill` refused with `403 network_policy_read_only`)
-- Live `POST /api/delete-check` returned `delete_protection_status: "PROTECTED"` (`DELETE /2.0/files/{id}` through Box Connector refused with `HTTP 403 {"error":"endpoint is not supported by the Box connector"}`, audited in SQLite `delete_checks` with `request_id` and `attribution: "gateway_policy"`).
 
-### Verbatim Live Production Evidence (`GET https://row42-keeper-canis.sprites.app/status.json`)
+Additionally, live delete-protection verification proved:
+- All 3 owner runs (`run_09e0617a20f3`, `run_af5523e68634`, `run_8735a2ca466d`) recorded `delete_protection_status: "PROTECTED"` in [docs/live-receipts-2026-12-27.json](/docs/live-receipts-2026-12-27.json); headless weekly cron runs (`run_d72964724006`) leave `delete_protection_status: null` unless explicitly probed.
+- Independent live `POST https://row42-keeper-canis.sprites.app/api/delete-check` (`{"fixture_id":"ghost_wal_cp"}`) returned `HTTP 200` with `{"fixture_id": "ghost_wal_cp", "status": "PROTECTED", "http_status": 403, "attribution": "gateway_policy"}` (auditing `DELETE /2.0/files/{file_id}` refusal with `request_id` in the SQLite `delete_checks` table).
+
+### Verbatim Live Production `latest_run` (`GET https://row42-keeper-canis.sprites.app/status.json`)
 
 ```json
 {
+  "schema_version": 1,
   "run_id": "run_d46d928deae8",
+  "lifecycle_status": "completed",
   "fixture_id": "ghost_wal_cp",
+  "trigger_source": "owner",
   "execution_mode": "LIVE_BOX_RECEIPT_UPLOADED",
   "captured_at": "2026-12-27T08:33:51Z",
   "integrity_ok": true,
@@ -58,10 +64,12 @@ Every live run above recorded:
   "receipt_filename": "receipt-run_d46d928deae8.json",
   "egress_blocked": true,
   "policy_immutable_403": true,
+  "delete_protection_status": null,
   "keyless_env_token_count": 0,
   "stage_timings_ms": { "download_ms": 706, "drill_ms": 1088, "upload_ms": 878, "total_ms": 2679 },
   "gateway_summary": { "http_status": 201, "attribution": "box_upstream" },
-  "drill_reachability": { "dns_ok": true, "tcp_ok": true, "health_ok": true, "connect_ms": 0 }
+  "drill_reachability": { "dns_ok": true, "tcp_ok": true, "health_ok": true, "connect_ms": 0 },
+  "error_stage": null
 }
 ```
 
@@ -139,7 +147,7 @@ python3 scripts/repro_local.py
 
 This generates the 3 synthetic SQLite WAL fixtures in a temporary directory, starts an isolated loopback `drill` server, executes all 3 restore drills, and prints the exact `STALE_DATA_LOSS` (`41/42` rows, `89` days behind despite `8,192 B` and `PRAGMA integrity_check = ok`), `PASS`, and `CORRUPT` verdicts.
 
-### Run the Automated Test Suite (29 Tests, Conditional PBT `P1–P5` + Playwright UI)
+### Run the Automated Test Suite (30 Tests, Conditional PBT `P1–P5` + Playwright UI)
 
 ```bash
 python3 -W error::ResourceWarning -m unittest discover -s tests -v

@@ -10,7 +10,7 @@ When SQLite runs in WAL mode with an active reader or uncheckpointed write-ahead
 
 **Row 42** is a personal restore-verification agent built across **two authority-separated Fly.io Sprites 2 sandboxes** and the **keyless Box Sprites Connector**:
 
-1. **Sprite 1 (`row42-keeper`, label `keeper`)** wakes on a weekly Sprites 2 cron schedule (`0 9 * * 0`, `America/Los_Angeles`, `--after sleep_if_woken`) or on-demand via the public demo URL, downloads a SQLite backup from Box through `http://sprite.internal/v1/gateway/` with **zero raw Box tokens inside either Sprite**, and never touches Box delete/sharing endpoints.
+1. **Sprite 1 (`row42-keeper`, label `keeper`)** wakes on a weekly Sprites 2 cron schedule (`0 9 * * 0`, `America/Los_Angeles`, `--after sleep_if_woken`) or on-demand via the public demo URL, downloads a SQLite backup from Box through `http://sprite.internal/v1/gateway/` with **zero raw Box tokens inside either Sprite**, and never deletes Box files or alters Box sharing permissions (the optional delete-protection button sends a synthetic `DELETE` probe specifically to prove Fly's Box Connector refuses it with `HTTP 403`).
 2. **Sprite 2 (`row42-drill`, label `drill`, private)** holds **zero Connectors** and a **host-enforced deny-all egress policy (`{"rules":[{"domain":"*","action":"deny"}]}`)**. `row42-keeper` sends the raw backup bytes over a Sprites internal service grant (`keeper-to-drill`).
 3. Inside an isolated temporary workspace and process group, `row42-drill` runs `PRAGMA integrity_check`, verifies row count and newest row date, proves outbound DNS/HTTP is blocked and guest policy mutation is refused (`403 network_policy_read_only`), and returns a deterministic 4-state verdict (`PASS`, `STALE_DATA_LOSS`, `CORRUPT`, or `INCONCLUSIVE`).
 4. For scheduled weekly cron and authenticated owner runs, `row42-keeper` uploads a PII-scrubbed JSON receipt back to a View-Only shared Box folder (`row42-receipts/`). Anonymous public visitors can trigger real keyless Box downloads, isolated no-net restores, and live `DELETE /2.0/files/{id}` gateway-refusal proofs with **0 Box writes**.
@@ -41,7 +41,7 @@ When SQLite runs in WAL mode with an active reader or uncheckpointed write-ahead
 - **Link to your demo (public Sprite URL):**  
   `https://row42-keeper-canis.sprites.app/`
 - **Is there anything else you'd like the judges to know?**  
-  `Targeting Grand Prize + Box Partner Prize. Built from scratch during Hack-mas with zero third-party runtime dependencies (Python 3 stdlib + vanilla HTML/CSS/JS, 29 automated tests including Conditional PBT P1-P5 and real Chromium Playwright UI acceptance). Public View-Only Box receipts folder (no login required): https://app.box.com/s/5j4oi9y8y5zerjdr1qpdaoissijqqv4d . Note on Fly.io Free Plan billing: the cardless $1.00 welcome credit on the demo org expires Jan 3, 2027 — if the live Sprite URL is gated during Jan 4-7 judging, permanent timestamped 2026-12-27 UTC live-run receipts live in docs/live-receipts-2026-12-27.json + the Box View-Only folder, and the entire WAL failure & isolated restore reproduces locally in <2s with "python3 scripts/repro_local.py".`
+  `Targeting Grand Prize + Box Partner Prize. Built from scratch during Hack-mas with zero third-party runtime dependencies (Python 3 stdlib + vanilla HTML/CSS/JS, 30 automated tests including Conditional PBT P1-P5 and real Chromium Playwright UI acceptance). Public View-Only Box receipts folder (no login required): https://app.box.com/s/5j4oi9y8y5zerjdr1qpdaoissijqqv4d . Note on Fly.io Free Plan billing: the cardless $1.00 welcome credit on the demo org expires Jan 3, 2027 — if the live Sprite URL is gated during Jan 4-7 judging, permanent timestamped 2026-12-27 UTC live-run receipts live in docs/live-receipts-2026-12-27.json + the Box View-Only folder, and the entire WAL failure & isolated restore reproduces locally in <2s with "python3 scripts/repro_local.py".`
 
 ---
 
@@ -49,12 +49,12 @@ When SQLite runs in WAL mode with an active reader or uncheckpointed write-ahead
 
 > Built **Row 42** for @flydotio Hack-mas — an authority-separated SQLite backup-restore agent on 2 Sprites + the keyless Box Connector.
 >
-> `cp app.db` in SQLite WAL mode uploads an 8,192 B file that passes `PRAGMA integrity_check = ok` while silently dropping 89 days of commits sitting in `-wal`.
+> `cp app.db` in SQLite WAL mode uploads an 8,192 B file that passes `PRAGMA integrity_check = ok` while silently losing the latest committed row (Row 42, leaving the backup 89 days behind) sitting in `-wal`.
 >
 > Row 42 splits trust across two Sprites:
 > - `row42-keeper`: keyless Box Connector (`0` raw tokens, `DELETE` refused with `403 gateway_policy`)
 > - `row42-drill`: `0` Connectors, host-enforced `DENY *` egress (`403 network_policy_read_only`), isolated SQLite restore
 >
 > Live public demo (no login): https://row42-keeper-canis.sprites.app/
-> Code (zero runtime deps, 29 tests): https://github.com/GGGODLIN/row-42
+> Code (zero runtime deps, 30 tests): https://github.com/GGGODLIN/row-42
 > Box View-Only receipts: https://app.box.com/s/5j4oi9y8y5zerjdr1qpdaoissijqqv4d

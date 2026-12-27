@@ -17,6 +17,7 @@ from typing import Any
 
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 RECEIPT_NAME_RE = re.compile(r"^receipt-[A-Za-z0-9_-]{1,64}\.json$")
+SHA1_HEX_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 MAX_DOWNLOAD_BYTES = 5 * 1024 * 1024
 MAX_RECEIPT_BYTES = 8 * 1024
 MAX_429_RETRIES = 2
@@ -300,30 +301,48 @@ class BoxGatewayClient:
         version_id: str | None = None
         meta_sha1: str | None = None
         meta_size: int | None = None
-        try:
-            m_status, _m_hdrs, m_body = self._request(
+        m_status = 0
+        m_hdrs: dict[str, str] = {}
+        m_body = b""
+        for attempt in range(MAX_TRANSIENT_DOWNLOAD_RETRIES + 1):
+            m_status, m_hdrs, m_body = self._request(
                 "GET",
                 f"{base}/2.0/files/{file_id}",
                 max_bytes=65536,
                 timeout_override=min(self._timeout_seconds, 5.0),
                 deadline=deadline,
             )
-            if m_status == 200:
-                meta = json.loads(m_body.decode("utf-8"))
-                if isinstance(meta, dict):
-                    fv = meta.get("file_version")
-                    if isinstance(fv, dict) and isinstance(fv.get("id"), str):
-                        version_id = fv["id"]
-                    if isinstance(meta.get("sha1"), str):
-                        meta_sha1 = meta["sha1"]
-                    raw_size = meta.get("size")
-                    if isinstance(raw_size, int) and not isinstance(raw_size, bool) and raw_size >= 0:
-                        meta_size = raw_size
-        except BoxGatewayError as exc:
-            if str(exc) == "run_deadline_exceeded":
-                raise
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            pass
+            if m_status in TRANSIENT_HTTP_STATUSES and attempt < MAX_TRANSIENT_DOWNLOAD_RETRIES:
+                if deadline is None or (deadline - time.monotonic()) > 1.5:
+                    self._sleep_fn(0.5)
+                    continue
+            break
+        m_telemetry = GatewayTelemetry(
+            m_status,
+            _extract_request_id(m_hdrs),
+            _attribute_response(m_status, m_hdrs, m_body),
+        )
+        if m_status != 200:
+            raise BoxGatewayError(f"box_metadata_http_{m_status}", m_telemetry)
+        try:
+            meta = json.loads(m_body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise BoxGatewayError("box_metadata_invalid_json", m_telemetry) from exc
+        if not isinstance(meta, dict):
+            raise BoxGatewayError("box_metadata_invalid_json", m_telemetry)
+        fv = meta.get("file_version")
+        if isinstance(fv, dict) and isinstance(fv.get("id"), str):
+            version_id = fv["id"]
+        raw_sha1 = meta.get("sha1")
+        if isinstance(raw_sha1, str) and SHA1_HEX_RE.fullmatch(raw_sha1):
+            meta_sha1 = raw_sha1
+        raw_size = meta.get("size")
+        if isinstance(raw_size, int) and not isinstance(raw_size, bool) and raw_size >= 0:
+            meta_size = raw_size
+        if meta_size is None:
+            raise BoxGatewayError("box_metadata_missing_size", m_telemetry)
+        if meta_sha1 is None:
+            raise BoxGatewayError("box_metadata_missing_sha1", m_telemetry)
 
         # Retry idempotent GET once on transient 5xx (observed when Sprites gateway refreshes an expired Box OAuth token).
         status = 0
@@ -348,12 +367,12 @@ class BoxGatewayClient:
             raise BoxGatewayError(f"box_download_http_{status}", telemetry)
 
         actual_sha1 = hashlib.sha1(content).hexdigest()
-        if meta_size is not None and len(content) != meta_size:
+        if len(content) != meta_size:
             raise BoxGatewayError(
                 f"box_download_size_mismatch: expected={meta_size} actual={len(content)}",
                 telemetry,
             )
-        if meta_sha1 is not None and actual_sha1.lower() != meta_sha1.lower():
+        if actual_sha1.lower() != meta_sha1.lower():
             raise BoxGatewayError("box_download_sha1_mismatch", telemetry)
         return BoxDownloadResult(
             content=content,
@@ -453,7 +472,13 @@ class BoxGatewayClient:
         if not isinstance(existing_doc, dict) or existing_doc.get("run_id") != expected_run_id:
             raise BoxGatewayError("conflict_run_id_mismatch", conflict_telemetry)
         for field in IMMUTABLE_RECEIPT_IDENTITY_FIELDS:
-            if field in expected_doc and existing_doc.get(field) != expected_doc[field]:
+            if field not in expected_doc:
+                raise ValueError(f"receipt payload missing required identity field: {field}")
+            if field not in existing_doc:
+                raise BoxGatewayError(f"conflict_receipt_identity_missing:{field}", conflict_telemetry)
+            expected_val = expected_doc[field]
+            existing_val = existing_doc[field]
+            if type(existing_val) is not type(expected_val) or existing_val != expected_val:
                 raise BoxGatewayError(f"conflict_receipt_identity_mismatch:{field}", conflict_telemetry)
         return existing_id, c_telemetry
 

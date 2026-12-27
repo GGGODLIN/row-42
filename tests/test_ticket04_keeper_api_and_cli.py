@@ -44,6 +44,7 @@ class _ProgrammableBoxGateway:
         self.download_started: threading.Event | None = None
         self.truncate_download_to: int | None = None
         self.override_meta_sha1: str | None = None
+        self.meta_mode = "ok"
         self.uploaded_files: dict[str, tuple[str, bytes]] = {}
         self.preseeded_conflict_doc: dict[str, Any] | None = None
         self.calls: list[tuple[str, str]] = []
@@ -140,15 +141,22 @@ class _ProgrammableBoxGateway:
                 if sub.startswith("/2.0/files/"):
                     fid = sub[len("/2.0/files/") :]
                     if fid in parent.fixture_bytes:
+                        if parent.meta_mode == "http_503":
+                            self._send(503, b'{"error":"metadata_unavailable"}', extra_headers={"X-Request-Id": "req_meta_503"})
+                            return
                         raw_bytes = parent.fixture_bytes[fid]
                         sha1 = parent.override_meta_sha1 or hashlib.sha1(raw_bytes).hexdigest()
-                        meta = {
+                        meta: dict[str, Any] = {
                             "id": fid,
                             "name": f"{fid}.db",
                             "size": len(raw_bytes),
                             "sha1": sha1,
                             "file_version": {"id": "ver_1"},
                         }
+                        if parent.meta_mode == "missing_size":
+                            meta.pop("size", None)
+                        elif parent.meta_mode == "missing_sha1":
+                            meta.pop("sha1", None)
                         self._send(200, json.dumps(meta).encode("utf-8"), extra_headers={"X-Request-Id": "req_meta_1"})
                         return
                     self._send(404, b'{"type":"error","status":404}')
@@ -861,6 +869,51 @@ class Ticket04KeeperApiAndCliTests(unittest.TestCase):
         finally:
             bad_srv.shutdown()
             bad_srv.server_close()
+
+    def test_strict_box_metadata_and_12_field_reconciliation(self) -> None:
+        """Fail closed on missing Box metadata (503 / missing size / missing sha1) and strict 12-field key/type reconciliation."""
+        for bad_mode in ("http_503", "missing_size", "missing_sha1"):
+            self.box.meta_mode = bad_mode
+            res = self.keeper_app.run_drill_sync("healthy_backup", "owner")
+            self.box.meta_mode = "ok"
+            self.assertEqual(res["lifecycle_status"], "failed", f"expected fail-closed for meta_mode={bad_mode}")
+            self.assertEqual(res["error_stage"], "downloading")
+
+        corrupt_base = {
+            "schema_version": 1,
+            "run_id": "<match_incoming>",
+            "fixture_id": "corrupt_truncated",
+            "trigger_source": "owner",
+            "verdict": "CORRUPT",
+            "integrity_ok": False,
+            "row_count": None,
+            "expected_row_count": 42,
+            "newest_row_date": None,
+            "expected_newest_date": "2026-12-26",
+            "missing_rows": None,
+            "lag_days": None,
+        }
+        self.box.upload_mode = "conflict_409"
+        for missing_key in ("row_count", "newest_row_date", "missing_rows", "lag_days"):
+            doc = dict(corrupt_base)
+            doc.pop(missing_key)
+            self.box.preseeded_conflict_doc = doc
+            r = self.keeper_app.run_drill_sync("corrupt_truncated", "owner")
+            self.assertEqual(r["lifecycle_status"], "completed_upload_failed", f"missing {missing_key} must reject 409 reconcile")
+
+        bool_doc = dict(corrupt_base)
+        bool_doc["schema_version"] = True
+        self.box.preseeded_conflict_doc = bool_doc
+        r_bool = self.keeper_app.run_drill_sync("corrupt_truncated", "owner")
+        self.assertEqual(r_bool["lifecycle_status"], "completed_upload_failed", "bool True must not equal int 1")
+
+        self.box.preseeded_conflict_doc = dict(corrupt_base)
+        r_exact = self.keeper_app.run_drill_sync("corrupt_truncated", "owner")
+        self.box.preseeded_conflict_doc = None
+        self.box.upload_mode = "ok"
+        self.assertEqual(r_exact["lifecycle_status"], "completed")
+        self.assertEqual(r_exact["upload_status"], "reconciled_existing")
+
 
         # C6: Non-spec /api/fixtures endpoint is not exposed (returns 404)
         st_fix, _h, _d = _http_json(self.khost, self.kport, "GET", "/api/fixtures")
