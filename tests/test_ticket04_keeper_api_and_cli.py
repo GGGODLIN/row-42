@@ -468,6 +468,52 @@ class Ticket04KeeperApiAndCliTests(unittest.TestCase):
         self.assertFalse("conn_box_synth999" in out)
         self.assertFalse(self.owner_token in out)
 
+        # Also exercise scripts/run_drill.py subprocess CLI end-to-end against loopback Box + drill
+        cfg_file = self.tmp_path / "deploy.json"
+        cfg_file.write_text(
+            json.dumps(
+                {
+                    "db_path": str(self.db_path),
+                    "box_receipts_folder_id": "folder_receipts_1",
+                    "drill_url": self.drill_url,
+                    "gateway_list_url": f"{self.box.base}/v1/gateway/list",
+                    "fixtures": {
+                        "ghost_wal_cp": {
+                            "box_file_id": "f_ghost",
+                            "freshness_reference": {
+                                "expected_row_count": 42,
+                                "expected_max_id": 42,
+                                "expected_newest_date": "2026-12-26",
+                            },
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.box.upload_mode = "ok"
+        run_proc = subprocess.run(
+            [
+                sys.executable,
+                str(repo_root / "scripts" / "run_drill.py"),
+                "--config",
+                str(cfg_file),
+                "--trigger",
+                "cron",
+                "--fixture",
+                "ghost_wal_cp",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(run_proc.returncode, 0, run_proc.stderr)
+        cli_results = json.loads(run_proc.stdout)
+        self.assertEqual(len(cli_results), 1)
+        self.assertEqual(cli_results[0]["verdict"], "STALE_DATA_LOSS")
+        self.assertEqual(cli_results[0]["upload_status"], "uploaded")
+
 
 if __name__ == "__main__":
     unittest.main()
