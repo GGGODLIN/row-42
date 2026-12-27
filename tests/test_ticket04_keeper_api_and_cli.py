@@ -33,6 +33,7 @@ class _ProgrammableBoxGateway:
         self.delete_mode = "gateway_403"
         self.upload_mode = "ok"
         self.upload_429_remaining = 0
+        self.download_500_remaining = 0
         self.download_delay_s = 0.0
         self.uploaded_files: dict[str, tuple[str, bytes]] = {}
         self.calls: list[tuple[str, str]] = []
@@ -93,6 +94,11 @@ class _ProgrammableBoxGateway:
                     fid = sub[len("/2.0/files/") : -len("/content")]
                     if parent.download_delay_s > 0:
                         time.sleep(parent.download_delay_s)
+                    with parent._lock:
+                        if parent.download_500_remaining > 0:
+                            parent.download_500_remaining -= 1
+                            self._send(500, b'{"error":"transient_token_refresh"}', extra_headers={"X-Request-Id": "req_dl_500"})
+                            return
                     if fid in parent.fixture_bytes:
                         self._send(200, parent.fixture_bytes[fid], content_type="application/octet-stream", extra_headers={"X-Request-Id": "req_dl_1"})
                         return
@@ -313,6 +319,17 @@ class Ticket04KeeperApiAndCliTests(unittest.TestCase):
         self.assertEqual(len(dl.content), 8192)
         self.assertEqual(dl.telemetry.http_status, 200)
         self.assertEqual(dl.telemetry.request_id, "req_dl_1")
+
+        # Single transient 500 on idempotent GET download (e.g., Box OAuth refresh) recovers via bounded retry
+        retry_sleeps: list[float] = []
+        retry_client = BoxGatewayClient(
+            f"{self.box.base}/v1/gateway/list", timeout_seconds=2.0, sleep_fn=retry_sleeps.append
+        )
+        self.box.download_500_remaining = 1
+        dl_recovered = retry_client.download_file("f_ghost")
+        self.assertEqual(len(dl_recovered.content), 8192)
+        self.assertEqual(dl_recovered.telemetry.http_status, 200)
+        self.assertEqual(len(retry_sleeps), 1)
 
         self.assertEqual(count_env_box_tokens({"PATH": "/usr/bin", "HOME": "/root"}), 0)
         self.assertEqual(count_env_box_tokens({"BOX_ACCESS_TOKEN": "fake", "BOX_CLIENT_SECRET": "fake2"}), 2)

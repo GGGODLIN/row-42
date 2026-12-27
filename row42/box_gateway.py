@@ -19,6 +19,8 @@ RECEIPT_NAME_RE = re.compile(r"^receipt-[A-Za-z0-9_-]{1,64}\.json$")
 MAX_DOWNLOAD_BYTES = 5 * 1024 * 1024
 MAX_RECEIPT_BYTES = 8 * 1024
 MAX_429_RETRIES = 2
+MAX_TRANSIENT_DOWNLOAD_RETRIES = 1
+TRANSIENT_HTTP_STATUSES = frozenset({500, 502, 503, 504})
 BOX_SECRET_KEY_RE = re.compile(
     r"(?i)box.*(?:token|secret|key|oauth|credential|auth)|(?:token|secret|key|oauth|credential|auth).*box"
 )
@@ -157,7 +159,7 @@ class BoxGatewayClient:
         self,
         gateway_list_url: str = "http://sprite.internal/v1/gateway/list",
         *,
-        timeout_seconds: float = 10.0,
+        timeout_seconds: float = 20.0,
         sleep_fn: Callable[[float], None] = time.sleep,
         upload_path_template: str = "/upload/files/content",
     ) -> None:
@@ -268,7 +270,16 @@ class BoxGatewayClient:
         except (BoxGatewayError, UnicodeDecodeError, json.JSONDecodeError):
             pass
 
-        status, headers, content = self._request("GET", f"{base}/2.0/files/{file_id}/content")
+        # Retry idempotent GET once on transient 5xx (observed when Sprites gateway refreshes an expired Box OAuth token).
+        status = 0
+        headers: dict[str, str] = {}
+        content = b""
+        for attempt in range(MAX_TRANSIENT_DOWNLOAD_RETRIES + 1):
+            status, headers, content = self._request("GET", f"{base}/2.0/files/{file_id}/content")
+            if status in TRANSIENT_HTTP_STATUSES and attempt < MAX_TRANSIENT_DOWNLOAD_RETRIES:
+                self._sleep_fn(0.5)
+                continue
+            break
         telemetry = GatewayTelemetry(
             status,
             _extract_request_id(headers),

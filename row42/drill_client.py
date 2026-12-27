@@ -31,7 +31,7 @@ class DrillCallError(RuntimeError):
 class DrillClient:
     """Measures DNS, TCP, /health, and /drill sequentially with shared run_id."""
 
-    def __init__(self, drill_url: str, *, timeout_seconds: float = 16.0) -> None:
+    def __init__(self, drill_url: str, *, timeout_seconds: float = 25.0) -> None:
         parsed = urlparse(drill_url)
         if parsed.scheme not in ("http", "https") or not parsed.hostname:
             raise ValueError(f"invalid drill_url: {drill_url!r}")
@@ -66,15 +66,15 @@ class DrillClient:
         tcp_started = time.monotonic()
         try:
             with socket.create_connection(
-                (self._host, self._port), timeout=min(5.0, self._timeout_seconds)
+                (self._host, self._port), timeout=min(10.0, self._timeout_seconds)
             ):
                 reachability["tcp_ok"] = True
                 reachability["connect_ms"] = max(0, int((time.monotonic() - tcp_started) * 1000))
         except OSError as exc:
             raise DrillCallError("tcp", f"{type(exc).__name__}: {exc}", reachability) from exc
 
-        # 3. Read-only /health probe
-        conn = self._open_conn(timeout=min(5.0, self._timeout_seconds))
+        # 3. Read-only /health probe (allow up to 20s so a suspended drill Sprite finishes cold wake)
+        conn = self._open_conn(timeout=min(20.0, self._timeout_seconds))
         try:
             conn.request("GET", f"{self._base_path}/health", headers={"X-Row42-Run-Id": run_id})
             resp = conn.getresponse()
