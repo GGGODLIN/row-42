@@ -14,6 +14,14 @@ class FreshnessReference:
     expected_max_id: int
     expected_newest_date: str
 
+    def __post_init__(self) -> None:
+        if (
+            not isinstance(self.expected_newest_date, str)
+            or len(self.expected_newest_date) != 10
+        ):
+            raise ValueError(f"expected_newest_date must be YYYY-MM-DD: {self.expected_newest_date!r}")
+        dt.date.fromisoformat(self.expected_newest_date)
+
 
 @dataclass(frozen=True)
 class VerdictResult:

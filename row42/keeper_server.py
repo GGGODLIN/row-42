@@ -59,6 +59,7 @@ class KeeperConfig:
     gateway_list_url: str = "http://sprite.internal/v1/gateway/list"
     owner_token: str = ""
     rate_limit_per_min: int = 6
+    run_budget_seconds: float = 55.0
     next_run_at: str | None = None
     static_dir: Path | None = None
     box_client_override: BoxGatewayClient | None = None
@@ -106,6 +107,7 @@ def load_keeper_config(config_path: Path) -> KeeperConfig:
         ),
         owner_token=str(os.environ.get("ROW42_OWNER_TOKEN", raw.get("owner_token", ""))),
         rate_limit_per_min=int(raw.get("rate_limit_per_min", 6)),
+        run_budget_seconds=min(55.0, max(1.0, float(raw.get("run_budget_seconds", 55.0)))),
         next_run_at=raw.get("next_run_at"),
         static_dir=static_dir if static_dir.is_dir() else None,
     )
@@ -135,42 +137,75 @@ class _SlidingWindowLimiter:
 class KeeperApp:
     """Stateful coordinator owning the SQLite runs ledger, single-flight table, and adapters."""
 
-    def __init__(self, config: KeeperConfig) -> None:
+    def __init__(self, config: KeeperConfig, *, reconcile_on_startup: bool = True) -> None:
         self.config = config
         self.fixtures: dict[str, FixtureConfig] = dict(config.fixtures or {})
         self.ledger = RunsLedger(config.db_path)
-        self.ledger.reconcile_orphans_on_startup()
+        if reconcile_on_startup:
+            self.ledger.reconcile_orphans_on_startup()
         self.box = config.box_client_override or BoxGatewayClient(config.gateway_list_url)
         self.drill = config.drill_client_override or DrillClient(config.drill_url)
         self._drill_limiter = _SlidingWindowLimiter(config.rate_limit_per_min, 60.0, config.clock_fn)
-        self._delete_limiter = _SlidingWindowLimiter(
-            max(12, config.rate_limit_per_min * 2), 60.0, config.clock_fn
-        )
+        self._delete_limiter = _SlidingWindowLimiter(config.rate_limit_per_min, 60.0, config.clock_fn)
         self._lock = threading.Lock()
+        self._ops_cond = threading.Condition(self._lock)
+        self._closing = False
+        self._close_ledger_when_idle = False
+        self._ledger_closed = False
+        self._active_ops = 0
         self._in_flight: dict[str, str] = {}
         self._workers: list[threading.Thread] = []
-        self._last_delete_protection_status: str | None = None
+        self._delete_protection_by_fixture: dict[tuple[str, str], str] = {}
 
-    def close(self) -> None:
+    def _leave_op(self) -> None:
+        should_close_ledger = False
         with self._lock:
-            workers = list(self._workers)
+            self._active_ops = max(0, self._active_ops - 1)
+            if self._active_ops == 0:
+                self._ops_cond.notify_all()
+                if self._close_ledger_when_idle and not self._ledger_closed:
+                    self._ledger_closed = True
+                    should_close_ledger = True
+        if should_close_ledger:
+            self.ledger.close()
+
+    def close(self, *, drain_timeout: float = 60.0) -> None:
+        deadline = time.monotonic() + max(0.05, drain_timeout)
+        with self._lock:
+            self._closing = True
+            while self._active_ops > 0:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    break
+                self._ops_cond.wait(timeout=remaining)
+            workers = [t for t in self._workers if t.ident is not None]
         for t in workers:
-            t.join(timeout=5.0)
-        self.ledger.close()
+            remaining = max(0.0, deadline - time.monotonic())
+            if remaining <= 0.0:
+                break
+            t.join(timeout=remaining)
+        should_close_now = False
+        with self._lock:
+            if self._active_ops == 0 and not self._ledger_closed:
+                self._ledger_closed = True
+                should_close_now = True
+            elif not self._ledger_closed:
+                # Defer ledger close until the last active writer exits instead of closing under it.
+                self._close_ledger_when_idle = True
+        if should_close_now:
+            self.ledger.close()
 
     def _new_run_id(self) -> str:
         return f"run_{uuid.uuid4().hex[:12]}"
 
     def get_public_status(self) -> dict[str, Any]:
-        latest = self.ledger.get_latest_run()
-        latest_uploaded = self.ledger.get_latest_uploaded_box_run()
-        schedule = self.ledger.get_schedule_summary(next_run_at=self.config.next_run_at)
+        snap = self.ledger.get_status_snapshot(next_run_at=self.config.next_run_at)
         return to_public_status(
             service_status="ok",
-            latest_run=latest,
-            latest_uploaded_box_run=latest_uploaded,
+            latest_run=snap["latest_run"],
+            latest_uploaded_box_run=snap["latest_uploaded_box_run"],
             box_receipts_folder_url=self.config.box_receipts_folder_url,
-            schedule=schedule,
+            schedule=snap["schedule"],
         )
 
     def get_public_run(self, run_id: str) -> dict[str, Any] | None:
@@ -178,20 +213,6 @@ class KeeperApp:
             return None
         row = self.ledger.get_run(run_id)
         return to_public_receipt(row) if row is not None else None
-
-    def list_public_fixtures(self) -> list[dict[str, Any]]:
-        out: list[dict[str, Any]] = []
-        for fid, cfg in self.fixtures.items():
-            out.append(
-                {
-                    "fixture_id": fid,
-                    "label": cfg.label or fid,
-                    "description": cfg.description,
-                    "expected_row_count": cfg.freshness_reference.expected_row_count,
-                    "expected_newest_date": cfg.freshness_reference.expected_newest_date,
-                }
-            )
-        return out
 
     def verify_owner_auth(self, auth_header: str | None) -> tuple[bool, int]:
         if not auth_header or not auth_header.startswith("Bearer "):
@@ -209,6 +230,8 @@ class KeeperApp:
             return 400, {}, {"error": "INVALID_FIXTURE_ID"}
 
         with self._lock:
+            if self._closing:
+                return 503, {}, {"error": "SERVICE_SHUTTING_DOWN"}
             existing_id = self._in_flight.get(fixture_id)
             if existing_id is not None:
                 existing = self.ledger.get_run(existing_id)
@@ -229,70 +252,124 @@ class KeeperApp:
                 )
 
             run_id = self._new_run_id()
-            self.ledger.create_run(run_id, "anonymous_demo", fixture_id, fixture.box_file_id)
+            lock_handle = self.ledger.acquire_run_lock(run_id)
+            try:
+                self.ledger.create_run(run_id, "anonymous_demo", fixture_id, fixture.box_file_id)
+            except Exception:
+                self.ledger.release_run_lock(lock_handle)
+                raise
             self._in_flight[fixture_id] = run_id
+            self._active_ops += 1
 
             worker = threading.Thread(
                 target=self._run_async_worker,
-                args=(run_id, fixture, "anonymous_demo"),
+                args=(run_id, fixture, "anonymous_demo", lock_handle),
                 daemon=True,
             )
             self._workers = [t for t in self._workers if t.is_alive()]
+            try:
+                worker.start()
+            except Exception as exc:  # noqa: BLE001
+                self._in_flight.pop(fixture_id, None)
+                try:
+                    self.ledger.mark_failed(
+                        run_id,
+                        error_detail=f"worker_start_failed: {type(exc).__name__}: {exc}",
+                    )
+                finally:
+                    self.ledger.release_run_lock(lock_handle)
+                    self._active_ops = max(0, self._active_ops - 1)
+                    if self._active_ops == 0:
+                        self._ops_cond.notify_all()
+                return 503, {}, {"error": "WORKER_START_FAILED"}
             self._workers.append(worker)
-            worker.start()
 
         return 202, {}, {"run_id": run_id, "coalesced": False, "lifecycle_status": "created"}
 
-    def _run_async_worker(self, run_id: str, fixture: FixtureConfig, trigger_source: str) -> None:
+    def _run_async_worker(
+        self,
+        run_id: str,
+        fixture: FixtureConfig,
+        trigger_source: str,
+        lock_handle: tuple[int, Path] | None,
+    ) -> None:
         try:
             self._execute_run(run_id, fixture, trigger_source)
         finally:
-            with self._lock:
-                if self._in_flight.get(fixture.fixture_id) == run_id:
-                    self._in_flight.pop(fixture.fixture_id, None)
+            try:
+                self.ledger.release_run_lock(lock_handle)
+            finally:
+                with self._lock:
+                    if self._in_flight.get(fixture.fixture_id) == run_id:
+                        self._in_flight.pop(fixture.fixture_id, None)
+                self._leave_op()
 
     def run_drill_sync(self, fixture_id: str, trigger_source: str) -> dict[str, Any]:
         fixture = self.fixtures.get(fixture_id)
         if fixture is None:
             raise ValueError(f"unknown fixture_id: {fixture_id!r}")
-        run_id = self._new_run_id()
-        self.ledger.create_run(run_id, trigger_source, fixture_id, fixture.box_file_id)
-        final_row = self._execute_run(run_id, fixture, trigger_source)
-        return to_public_receipt(final_row)
+        with self._lock:
+            if self._closing:
+                raise RuntimeError("service_shutting_down")
+            self._active_ops += 1
+        try:
+            run_id = self._new_run_id()
+            with self.ledger.hold_run_lock(run_id):
+                self.ledger.create_run(run_id, trigger_source, fixture_id, fixture.box_file_id)
+                final_row = self._execute_run(run_id, fixture, trigger_source)
+            return to_public_receipt(final_row)
+        finally:
+            self._leave_op()
 
     def run_delete_check(self, fixture_id: str) -> tuple[int, dict[str, str], dict[str, Any]]:
         fixture = self.fixtures.get(fixture_id)
         if fixture is None:
             return 400, {}, {"error": "INVALID_FIXTURE_ID"}
-        allowed, retry_after = self._delete_limiter.allow()
-        if not allowed:
-            return (
-                429,
-                {"Retry-After": str(retry_after)},
-                {"error": "RATE_LIMITED", "retry_after_seconds": retry_after},
-            )
-
-        result = self.box.probe_delete_protection(fixture.box_file_id)
         with self._lock:
-            self._last_delete_protection_status = result.status
-        return (
-            200,
-            {},
-            {
-                "fixture_id": fixture_id,
-                "status": result.status,
-                "http_status": result.telemetry.http_status,
-                "attribution": result.telemetry.attribution,
-            },
-        )
+            if self._closing:
+                return 503, {}, {"error": "SERVICE_SHUTTING_DOWN"}
+            allowed, retry_after = self._delete_limiter.allow()
+            if not allowed:
+                return (
+                    429,
+                    {"Retry-After": str(retry_after)},
+                    {"error": "RATE_LIMITED", "retry_after_seconds": retry_after},
+                )
+            self._active_ops += 1
+        try:
+            deadline = time.monotonic() + min(15.0, self.config.run_budget_seconds)
+            result = self.box.probe_delete_protection(fixture.box_file_id, deadline=deadline)
+            self.ledger.record_delete_check(
+                fixture_id=fixture_id,
+                box_file_id=fixture.box_file_id,
+                status=result.status,
+                http_status=result.telemetry.http_status,
+                request_id=result.telemetry.request_id,
+                attribution=result.telemetry.attribution,
+            )
+            with self._lock:
+                self._delete_protection_by_fixture[(fixture_id, fixture.box_file_id)] = result.status
+            return (
+                200,
+                {},
+                {
+                    "fixture_id": fixture_id,
+                    "status": result.status,
+                    "http_status": result.telemetry.http_status,
+                    "attribution": result.telemetry.attribution,
+                },
+            )
+        finally:
+            self._leave_op()
 
     def _execute_run(self, run_id: str, fixture: FixtureConfig, trigger_source: str) -> dict[str, Any]:
         started = time.monotonic()
+        deadline = started + self.config.run_budget_seconds
 
         # 1. Keyless Box download
         self.ledger.mark_downloading(run_id)
         try:
-            dl = self.box.download_file(fixture.box_file_id)
+            dl = self.box.download_file(fixture.box_file_id, deadline=deadline)
         except BoxGatewayError as exc:
             total_ms = max(1, int((time.monotonic() - started) * 1000))
             return self.ledger.mark_failed(
@@ -300,6 +377,7 @@ class KeeperApp:
                 error_detail=str(exc),
                 gateway_summary={
                     "http_status": exc.telemetry.http_status,
+                    "request_id": exc.telemetry.request_id,
                     "attribution": exc.telemetry.attribution,
                 },
                 total_ms=total_ms,
@@ -318,11 +396,12 @@ class KeeperApp:
             download_ms=dl.duration_ms,
             gateway_summary={
                 "http_status": dl.telemetry.http_status,
+                "request_id": dl.telemetry.request_id,
                 "attribution": dl.telemetry.attribution,
             },
         )
         try:
-            drill_res = self.drill.execute_drill(run_id, dl.content)
+            drill_res = self.drill.execute_drill(run_id, dl.content, deadline=deadline)
         except DrillCallError as exc:
             total_ms = max(1, int((time.monotonic() - started) * 1000))
             return self.ledger.mark_failed(
@@ -338,10 +417,19 @@ class KeeperApp:
             )
 
         # 3. Deterministic verdict calculation + keyless env audit
-        verdict_res = compute_verdict(drill_res.observations, fixture.freshness_reference)
+        try:
+            verdict_res = compute_verdict(drill_res.observations, fixture.freshness_reference)
+        except Exception as exc:  # noqa: BLE001
+            total_ms = max(1, int((time.monotonic() - started) * 1000))
+            return self.ledger.mark_failed(
+                run_id,
+                error_detail=f"verdict_error: {type(exc).__name__}: {exc}",
+                drill_reachability=drill_res.reachability,
+                total_ms=total_ms,
+            )
         keyless_count = count_env_box_tokens()
         with self._lock:
-            del_status = self._last_delete_protection_status
+            del_status = self._delete_protection_by_fixture.get((fixture.fixture_id, fixture.box_file_id))
         verdict_row = self.ledger.mark_verdict_computed(
             run_id,
             drill_res.observations,
@@ -378,6 +466,7 @@ class KeeperApp:
                 filename,
                 receipt_bytes,
                 expected_run_id=run_id,
+                deadline=deadline,
             )
         except BoxGatewayError as exc:
             upload_ms = max(1, int((time.monotonic() - upload_started) * 1000))
@@ -389,6 +478,7 @@ class KeeperApp:
                 total_ms=total_ms,
                 gateway_summary={
                     "http_status": exc.telemetry.http_status,
+                    "request_id": exc.telemetry.request_id,
                     "attribution": exc.telemetry.attribution,
                 },
             )
@@ -411,6 +501,7 @@ class KeeperApp:
             total_ms=total_ms,
             gateway_summary={
                 "http_status": up.telemetry.http_status,
+                "request_id": up.telemetry.request_id,
                 "attribution": up.telemetry.attribution,
             },
         )
@@ -500,9 +591,6 @@ def create_keeper_server(config: KeeperConfig) -> tuple[ThreadingHTTPServer, Kee
                 return
             if path == "/status.json":
                 self._send_json(200, app.get_public_status())
-                return
-            if path == "/api/fixtures":
-                self._send_json(200, {"fixtures": app.list_public_fixtures()})
                 return
             if path.startswith("/api/runs/"):
                 run_id = path[len("/api/runs/") :]

@@ -83,8 +83,8 @@ printf '%s\n' '{"rules":[{"domain":"*","action":"deny"}]}' | \
 
 POLICY_OUT="$(flyctl sprites network-policy show -s "$DRILL_SPRITE" --org "$FLY_ORG")"
 echo "$POLICY_OUT"
-if ! grep -q "deny" <<<"$POLICY_OUT"; then
-  echo "Error: failed to verify deny-all network policy on $DRILL_SPRITE" >&2
+if ! grep -Eq 'deny.*\*|\*.*deny' <<<"$POLICY_OUT"; then
+  echo "Error: failed to verify wildcard deny-all (*) network policy on $DRILL_SPRITE" >&2
   exit 1
 fi
 

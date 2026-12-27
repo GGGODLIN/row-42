@@ -107,7 +107,7 @@
           <p class="control-hint">Public clicks run real keyless Box reads and isolated no-net restores with <strong>0 Box writes</strong>.</p>
         </div>
 
-        <div class="fixture-list" data-testid="fixture-list" role="radiogroup" aria-label="Synthetic SQLite backup fixtures">
+        <div class="fixture-list" data-testid="fixture-list" role="group" aria-label="Synthetic SQLite backup fixtures">
           <button type="button" class="fixture-pill is-selected" data-testid="fixture-pill-ghost_wal_cp" data-fixture-id="ghost_wal_cp" aria-pressed="true">
             <span class="fixture-name">Ghost WAL Copy (cp app.db)</span>
             <span class="fixture-desc">Copied during WAL mode: 8,192 B, integrity=ok, missing Row 42.</span>
@@ -228,13 +228,13 @@
         <article class="panel proof-card">
           <div class="proof-head">
             <p class="eyebrow">Keyless Connector Audit</p>
-            <span class="proof-status" data-testid="keyless-audit-status" data-state="pass">0 RAW TOKENS</span>
+            <span class="proof-status" data-testid="keyless-audit-status" data-state="idle">NOT VERIFIED</span>
           </div>
           <h3 class="proof-title">Zero Credentials in Sandbox</h3>
           <dl class="proof-kv">
             <div class="kv-row">
               <dt>Box Env Tokens</dt>
-              <dd class="mono" data-testid="keyless-token-count">0 raw tokens</dd>
+              <dd class="mono" data-testid="keyless-token-count">Run live drill to inspect</dd>
             </div>
             <div class="kv-row">
               <dt>Gateway Discovery</dt>

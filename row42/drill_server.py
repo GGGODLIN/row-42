@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import os
 import re
@@ -12,6 +13,7 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -93,8 +95,24 @@ def _probe_egress(host: str, port: int) -> tuple[bool, str]:
     try:
         with socket.create_connection((host, port), timeout=2.0):
             return False, "unexpected_outbound_connection_succeeded"
-    except OSError as exc:
+    except ConnectionRefusedError as exc:
+        # Receiving TCP RST means traffic reached a host instead of being blocked by deny-all egress.
+        return False, f"unexpected_host_reachable_refused: {exc}"
+    except (socket.gaierror, PermissionError, TimeoutError) as exc:
         return True, f"{type(exc).__name__}: {exc}"
+    except OSError as exc:
+        blocked_errnos = {
+            errno.EACCES,
+            errno.EPERM,
+            errno.ENETUNREACH,
+            errno.EHOSTUNREACH,
+            errno.ENETDOWN,
+            errno.EHOSTDOWN,
+            errno.ETIMEDOUT,
+        }
+        if exc.errno in blocked_errnos:
+            return True, f"{type(exc).__name__}: {exc}"
+        return False, f"unverified_os_error: {type(exc).__name__}: {exc}"
 
 
 def _probe_policy_immutability(cmd: list[str] | None) -> bool:
@@ -167,13 +185,14 @@ def _execute_isolated_drill(
 ) -> tuple[int, dict[str, Any]]:
     work_root = Path(config.work_root).resolve()
     work_root.mkdir(parents=True, exist_ok=True)
-    run_dir = (work_root / run_id).resolve()
-    if run_dir.parent != work_root:
+    if not RUN_ID_RE.fullmatch(run_id):
         return 400, {"error": "INVALID_RUN_ID", "run_id": run_id}
 
-    if run_dir.exists():
+    # Allocate a unique per-request directory atomically so concurrent calls with the same run_id never collide.
+    run_dir = Path(tempfile.mkdtemp(prefix=f"{run_id}-", dir=str(work_root))).resolve()
+    if run_dir.parent != work_root:
         shutil.rmtree(run_dir, ignore_errors=True)
-    run_dir.mkdir(parents=True, exist_ok=False)
+        return 400, {"error": "INVALID_RUN_ID", "run_id": run_id}
 
     proc: subprocess.Popen[bytes] | None = None
     try:
@@ -188,17 +207,13 @@ def _execute_isolated_drill(
                 "-m",
                 "row42.drill_server",
                 "--inspect-worker",
-                "--run-id",
-                run_id,
-                "--db-path",
-                str(db_path),
-                "--egress-host",
-                config.egress_probe_host,
-                "--egress-port",
-                str(config.egress_probe_port),
+                f"--run-id={run_id}",
+                f"--db-path={db_path}",
+                f"--egress-host={config.egress_probe_host}",
+                f"--egress-port={config.egress_probe_port}",
             ]
             if config.policy_probe_cmd is not None:
-                cmd.extend(["--policy-probe-json", json.dumps(config.policy_probe_cmd)])
+                cmd.append(f"--policy-probe-json={json.dumps(config.policy_probe_cmd)}")
 
         env = os.environ.copy()
         repo_root = str(Path(__file__).resolve().parents[1])

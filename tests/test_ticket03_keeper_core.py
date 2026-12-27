@@ -344,6 +344,47 @@ def _p1_oracle(obs: DrillObservations, ref: FreshnessReference | None, res: Verd
     }
 
 
+EXPECTED_PUBLIC_RECEIPT_KEYS = frozenset(
+    {
+        "schema_version",
+        "run_id",
+        "lifecycle_status",
+        "fixture_id",
+        "trigger_source",
+        "execution_mode",
+        "captured_at",
+        "integrity_ok",
+        "row_count",
+        "expected_row_count",
+        "newest_row_date",
+        "expected_newest_date",
+        "missing_rows",
+        "lag_days",
+        "verdict",
+        "upload_status",
+        "receipt_filename",
+        "egress_blocked",
+        "policy_immutable_403",
+        "delete_protection_status",
+        "keyless_env_token_count",
+        "stage_timings_ms",
+        "gateway_summary",
+        "drill_reachability",
+        "error_stage",
+    }
+)
+EXPECTED_PUBLIC_STATUS_KEYS = frozenset(
+    {
+        "schema_version",
+        "service_status",
+        "latest_run",
+        "latest_uploaded_box_run",
+        "box_receipts_folder_url",
+        "schedule",
+    }
+)
+
+
 def _p2_oracle(
     public_receipt: dict[str, object],
     public_status: dict[str, object],
@@ -366,11 +407,29 @@ def _p2_oracle(
         and set(sched.keys()).issubset({"next_run_at", "last_attempt_at", "last_success_at"})
     )
     return {
-        "receipt_keys_allowed": set(public_receipt.keys()).issubset(PUBLIC_RECEIPT_KEYS),
-        "status_keys_allowed": set(public_status.keys()).issubset(PUBLIC_STATUS_KEYS),
+        "receipt_keys_allowed": set(public_receipt.keys()).issubset(EXPECTED_PUBLIC_RECEIPT_KEYS),
+        "status_keys_allowed": set(public_status.keys()).issubset(EXPECTED_PUBLIC_STATUS_KEYS),
         "nested_keys_allowed": nested_keys_allowed,
         "zero_leaks": all(sub not in serialized for sub in forbidden_substrings),
     }
+
+
+def _p3_action_allowed(cur_status: str, act: str, trigger: str) -> bool:
+    """Independent legal transition table for P3 state machine."""
+    if act == "restart":
+        return True
+    allowed_sources: dict[str, set[str]] = {
+        "download": {"created"},
+        "drill": {"downloading"},
+        "verdict": {"drilling"},
+        "complete_readonly": {"verdict_computed"} if trigger == "anonymous_demo" else set(),
+        "start_upload": {"verdict_computed"} if trigger != "anonymous_demo" else set(),
+        "upload_ok": {"uploading"} if trigger != "anonymous_demo" else set(),
+        "upload_409_reconcile": {"uploading"} if trigger != "anonymous_demo" else set(),
+        "upload_fail": {"uploading"},
+        "fail": {"created", "downloading", "drilling"},
+    }
+    return cur_status in allowed_sources.get(act, set())
 
 
 def _p3_step_oracle(
@@ -621,6 +680,8 @@ class Ticket03PropertyAndCalibrationTests(unittest.TestCase):
                                 act = rng.choice(actions)
                         else:
                             act = rng.choice(actions)
+                        expected_allowed = _p3_action_allowed(cur, act, trigger)
+                        raised = False
                         try:
                             if act == "download":
                                 ledger.mark_downloading(run_id)
@@ -643,7 +704,13 @@ class Ticket03PropertyAndCalibrationTests(unittest.TestCase):
                             elif act == "restart":
                                 ledger.reconcile_orphans_on_startup()
                         except InvalidTransitionError:
+                            raised = True
                             witnesses["blocked_transitions"] += 1
+                        self.assertEqual(
+                            not raised,
+                            expected_allowed,
+                            f"P3 transition table mismatch: cur={cur} act={act} trigger={trigger} raised={raised}",
+                        )
 
                         row = ledger.get_run(run_id)
                         checks = _p3_step_oracle(row, prev_terminal, trigger, expected_verdict=vres.verdict)
@@ -771,6 +838,7 @@ class Ticket03PropertyAndCalibrationTests(unittest.TestCase):
             json.dumps({**base, "max_id": False}),
             json.dumps({**base, "newest_row_date": None}),
             json.dumps({**base, "newest_row_date": "12/26/2026"}),
+            json.dumps({**base, "newest_row_date": "20261226"}),
             json.dumps({**base, "row_count": 0, "max_id": 1, "newest_row_date": None}),
             json.dumps({**base, "duration_ms": -5}),
             json.dumps({**base, "duration_ms": False}),
@@ -785,6 +853,85 @@ class Ticket03PropertyAndCalibrationTests(unittest.TestCase):
             with self.assertRaises(DrillContractError) as ctx:
                 parse_drill_response(payload, expected_run_id="run_exhaustive")
             self.assertEqual(ctx.exception.code, "DRILL_CONTRACT_ERROR")
+
+    def test_review_regressions_cross_conn_atomicity_dates_filename_and_readonly_ledger(self) -> None:
+        # PY-10 / PY-15: Invalid FreshnessReference dates rejected at construction
+        for bad_date in ("2026-02-30", "20261226", "not-a-date"):
+            with self.assertRaises(ValueError):
+                FreshnessReference(42, 42, bad_date)
+
+        # PY-15: Mismatched receipt_filename for run_id scrubbed to None
+        mismatched = to_public_receipt(
+            {"run_id": "runA", "upload_status": "uploaded", "receipt_filename": "receipt-runB.json"}
+        )
+        self.assertIsNone(mismatched["receipt_filename"])
+
+        # PY-14: Read-only ledger rejects missing DB without creating file
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "does-not-exist.db"
+            with self.assertRaises(FileNotFoundError):
+                RunsLedger(missing, read_only=True)
+            self.assertFalse(missing.exists())
+
+            # PY-02 / PY-11 / PY-12 / PY-14: Cross-connection atomicity + verdict_computed->failed blocked + stale next_run_at
+            db_path = Path(tmp) / "atomic.db"
+            ledger_a = RunsLedger(db_path)
+            ledger_b = RunsLedger(db_path)
+            try:
+                ledger_a.create_run("race_run", "owner", "ghost_wal_cp", "f1", captured_at="2027-01-10T08:00:00Z")
+                ledger_a.mark_downloading("race_run")
+                # Simulate another connection reconciling mid-flight before A writes drilling
+                ledger_b.reconcile_orphans_on_startup()
+                self.assertEqual(ledger_b.get_run("race_run")["lifecycle_status"], "interrupted")
+                with self.assertRaises(InvalidTransitionError):
+                    ledger_a.mark_drilling("race_run")
+                self.assertEqual(ledger_a.get_run("race_run")["lifecycle_status"], "interrupted")
+
+                # PY-11: verdict_computed -> failed is strictly rejected
+                ledger_a.create_run("vc_run", "cron", "healthy_backup", "f2", captured_at="2027-01-10T09:00:00Z")
+                ledger_a.mark_downloading("vc_run")
+                ledger_a.mark_drilling("vc_run")
+                obs = _obs(run_id="vc_run")
+                ledger_a.mark_verdict_computed("vc_run", obs, compute_verdict(obs, FreshnessReference(42, 42, "2026-12-26")))
+                with self.assertRaises(InvalidTransitionError):
+                    ledger_a.mark_failed("vc_run", error_detail="illegal")
+                ledger_a.mark_uploading("vc_run")
+                ledger_a.complete_upload("vc_run", box_receipt_file_id="bf_vc")
+
+                # PY-12 & PY-14 & C6: Snapshot consistency and weekly schedule advancement past last_attempt_at
+                snap = ledger_a.get_status_snapshot(next_run_at="2027-01-03T08:00:00Z")
+                self.assertEqual(snap["latest_run"]["run_id"], "vc_run")
+                self.assertEqual(snap["latest_uploaded_box_run"]["run_id"], "vc_run")
+                self.assertEqual(snap["schedule"]["next_run_at"], "2027-01-17T08:00:00Z")
+                self.assertEqual(snap["schedule"]["last_attempt_at"], "2027-01-10T09:00:00Z")
+                # Invalid next_run_at degrades cleanly to None
+                snap_bad = ledger_a.get_status_snapshot(next_run_at="not-a-timestamp")
+                self.assertIsNone(snap_bad["schedule"]["next_run_at"])
+                # DST transition (2027-03-07 09:00 PST=17:00Z -> 2027-03-14 09:00 PDT=16:00Z)
+                from row42.ledger import _advance_weekly_next_run
+                self.assertEqual(
+                    _advance_weekly_next_run(
+                        "2027-03-07T17:00:00Z",
+                        last_attempt_at="2027-03-07T17:01:00Z",
+                        now_utc=dt.datetime(2027, 3, 7, 17, 2, tzinfo=dt.timezone.utc),
+                    ),
+                    "2027-03-14T16:00:00Z",
+                )
+
+                # C8: Kernel-enforced flock run lock protects active runs from startup orphan reconciliation
+                with ledger_a.hold_run_lock("locked_active_run"):
+                    ledger_a.create_run("locked_active_run", "owner", "ghost_wal_cp", "f1")
+                    ledger_a.mark_downloading("locked_active_run")
+                    reconciled_while_locked = ledger_b.reconcile_orphans_on_startup()
+                    self.assertNotIn("locked_active_run", reconciled_while_locked)
+                    self.assertEqual(ledger_b.get_run("locked_active_run")["lifecycle_status"], "downloading")
+                # Once lock is released (or holder crashes), orphan reconciliation immediately marks interrupted
+                reconciled_after_release = ledger_b.reconcile_orphans_on_startup()
+                self.assertIn("locked_active_run", reconciled_after_release)
+                self.assertEqual(ledger_b.get_run("locked_active_run")["lifecycle_status"], "interrupted")
+            finally:
+                ledger_a.close()
+                ledger_b.close()
 
 
 if __name__ == "__main__":

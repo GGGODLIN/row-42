@@ -143,12 +143,14 @@ def to_public_receipt(run_record: dict[str, Any]) -> dict[str, Any]:
 
     upload_status = _clean_enum(run_record.get("upload_status"), ALLOWED_UPLOAD_STATUSES)
     raw_filename = run_record.get("receipt_filename")
+    expected_filename = f"receipt-{run_id}.json" if run_id is not None else None
     receipt_filename = (
         raw_filename
-        if upload_status in ("uploaded", "reconciled_existing")
+        if expected_filename is not None
+        and upload_status in ("uploaded", "reconciled_existing")
         and isinstance(raw_filename, str)
+        and raw_filename == expected_filename
         and RECEIPT_FILE_RE.fullmatch(raw_filename)
-        and not FORBIDDEN_ID_PREFIX_RE.search(raw_filename[len("receipt-") : -len(".json")])
         else None
     )
 

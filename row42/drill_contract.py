@@ -76,8 +76,8 @@ def _require_bool(payload: dict[str, Any], key: str) -> bool:
 
 
 def _validate_iso_date(value: Any, key: str) -> str:
-    if not isinstance(value, str):
-        raise DrillContractError(f"field {key!r} must be ISO date string")
+    if not isinstance(value, str) or len(value) != 10:
+        raise DrillContractError(f"field {key!r} must be YYYY-MM-DD ISO date string")
     try:
         dt.date.fromisoformat(value)
     except ValueError as exc:

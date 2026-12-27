@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
+from typing import Any
 
 from playwright.sync_api import sync_playwright
 
@@ -110,6 +112,14 @@ class Ticket05PublicDemoUiTests(unittest.TestCase):
             ),
         )
         keeper_server, keeper_app = create_keeper_server(keeper_cfg)
+        drill_calls = {"count": 0}
+        orig_exec = keeper_app.drill.execute_drill
+
+        def _count_drill(run_id: str, payload: bytes, **kwargs: Any) -> Any:
+            drill_calls["count"] += 1
+            return orig_exec(run_id, payload, **kwargs)
+
+        keeper_app.drill.execute_drill = _count_drill  # type: ignore[method-assign]
         threading.Thread(target=keeper_server.serve_forever, daemon=True).start()
         khost, kport = keeper_server.server_address
 
@@ -127,6 +137,7 @@ class Ticket05PublicDemoUiTests(unittest.TestCase):
             "url": f"http://{khost}:{kport}/",
             "box": box,
             "app": keeper_app,
+            "drill_calls": drill_calls,
         }
 
     def test_ac1_passive_load_displays_above_the_fold_verdict_with_zero_box_or_drill_calls(self) -> None:
@@ -148,11 +159,23 @@ class Ticket05PublicDemoUiTests(unittest.TestCase):
         self.assertIn("SEEDED_REPLAY", badge)
         self.assertTrue(page.get_by_test_id("run-drill-btn").is_visible())
 
-        # 2. Seed one real owner run for ghost_wal_cp, clear calls, reload and verify instant LIVE verdict
+        # 2. Seed one real owner run for ghost_wal_cp, clear calls, reload and verify instant LIVE verdict (<1s, above fold, 0 drill calls)
+        drill_calls: dict[str, int] = env["drill_calls"]  # type: ignore[assignment]
         seeded = app.run_drill_sync("ghost_wal_cp", "owner")  # type: ignore[attr-defined]
         box.calls.clear()
-        page.reload(wait_until="networkidle")
+        drill_calls["count"] = 0
+        t0 = time.monotonic()
+        page.reload(wait_until="domcontentloaded")
+        page.wait_for_function(
+            """() => document.querySelector('[data-testid="execution-mode-badge"]')?.textContent.includes('LIVE_BOX_RECEIPT_UPLOADED')""",
+            timeout=1000,
+        )
+        self.assertLess(time.monotonic() - t0, 1.0, "canonical verdict must render within 1s")
         self.assertEqual(len(box.calls), 0, "passive reload must trigger 0 Box calls")
+        self.assertEqual(drill_calls["count"], 0, "passive reload must trigger 0 drill calls")
+        hero_box = page.locator(".verdict-panel").bounding_box()
+        assert hero_box is not None
+        self.assertLessEqual(hero_box["y"] + hero_box["height"], 900, "verdict hero must fit above the 900px fold")
 
         self.assertIn("LIVE_BOX_RECEIPT_UPLOADED", page.get_by_test_id("execution-mode-badge").inner_text())
         self.assertIn("STALE_DATA_LOSS", page.get_by_test_id("verdict-status").inner_text())
@@ -299,6 +322,164 @@ class Ticket05PublicDemoUiTests(unittest.TestCase):
         self.assertFalse(page.get_by_test_id("run-drill-btn").is_disabled())
         self.assertIn("Rate limit", page.get_by_test_id("error-banner").inner_text())
         self.assertEqual(page.get_by_test_id("latest-run-id").inner_text(), first_run_id)
+
+    def test_review_regressions_timeouts_races_honesty_429_polling_errors_and_focus(self) -> None:
+        # JS-01: Stalled /api/runs/* and /api/delete-check terminate cleanly via AbortController when clock advances 46s
+        env1 = self._start_stack()
+        page1 = self._new_page()
+        page1.clock.install()
+        page1.route("**/api/runs/*", lambda route: None)  # intentionally never fulfills
+        page1.route("**/api/delete-check", lambda route: None)
+        page1.goto(env1["url"], wait_until="domcontentloaded")  # type: ignore[arg-type]
+        page1.wait_for_function("""() => document.querySelector('[data-testid="run-drill-btn"]') !== null""")
+        page1.get_by_test_id("run-drill-btn").click()
+        page1.get_by_test_id("delete-check-btn").click()
+        page1.wait_for_function(
+            """() => document.querySelector('[data-testid="run-drill-btn"]')?.dataset.loading === 'true'"""
+        )
+        page1.clock.fast_forward(46000)
+        page1.wait_for_function(
+            """() => {
+                const dBtn = document.querySelector('[data-testid="run-drill-btn"]');
+                const delBtn = document.querySelector('[data-testid="delete-check-btn"]');
+                const retry = document.querySelector('[data-testid="delete-retry-btn"]');
+                const delSt = document.querySelector('[data-testid="delete-check-status"]');
+                const err = document.querySelector('[data-testid="error-banner"]');
+                return dBtn?.dataset.loading === 'false' && !dBtn.disabled
+                    && !delBtn.disabled && retry && !retry.hidden
+                    && delSt?.textContent.includes('UNVERIFIED')
+                    && err && !err.hidden;
+            }""",
+            timeout=5000,
+        )
+        page1.unroute_all(behavior="ignoreErrors")
+
+        # JS-02: Delayed /status.json neither blocks fixture selection nor clobbers newer drill run
+        env2 = self._start_stack()
+        env2["app"].run_drill_sync("corrupt_truncated", "owner")  # type: ignore[attr-defined]
+        page2 = self._new_page()
+        status_release = threading.Event()
+
+        def _delay_status(route: Any) -> None:
+            status_release.wait(timeout=3.0)
+            route.continue_()
+
+        page2.route("**/status.json", _delay_status)
+        page2.goto(env2["url"], wait_until="domcontentloaded")  # type: ignore[arg-type]
+        page2.get_by_test_id("fixture-pill-healthy_backup").click()
+        page2.get_by_test_id("run-drill-btn").click()
+        page2.wait_for_function(
+            """() => {
+                const btn = document.querySelector('[data-testid="run-drill-btn"]');
+                const v = document.querySelector('[data-testid="verdict-status"]');
+                return btn?.dataset.loading === 'false' && v?.textContent.includes('PASS');
+            }""",
+            timeout=8000,
+        )
+        healthy_run_id = page2.get_by_test_id("latest-run-id").inner_text()
+        status_release.set()
+        page2.wait_for_timeout(300)
+        self.assertEqual(page2.get_by_test_id("latest-run-id").inner_text(), healthy_run_id)
+        self.assertIn("PASS", page2.get_by_test_id("verdict-status").inner_text())
+        page2.unroute_all(behavior="ignoreErrors")
+
+        # JS-03 & JS-09: Switching fixture mid-download aborts old drill & observes active stepper step
+        env3 = self._start_stack()
+        box3: _ProgrammableBoxGateway = env3["box"]  # type: ignore[assignment]
+        gate3 = threading.Event()
+        started3 = threading.Event()
+        box3.download_gate = gate3
+        box3.download_started = started3
+        box3.download_500_remaining = 5
+        page3 = self._new_page()
+        page3.goto(env3["url"], wait_until="networkidle")  # type: ignore[arg-type]
+        page3.get_by_test_id("fixture-pill-healthy_backup").click()
+        page3.get_by_test_id("run-drill-btn").click()
+        self.assertTrue(started3.wait(timeout=5.0))
+        # Intermediate stepper step 1 must be active while downloading
+        page3.wait_for_function(
+            """() => document.querySelector('[data-testid="drill-stepper"] [data-step="1"]')?.dataset.state === 'active'""",
+            timeout=3000,
+        )
+        # Switch fixture to corrupt mid-flight -> loading clears immediately & late Healthy failure does NOT overwrite
+        page3.get_by_test_id("fixture-pill-corrupt_truncated").click()
+        self.assertFalse(page3.get_by_test_id("run-drill-btn").is_disabled())
+        gate3.set()
+        page3.wait_for_timeout(400)
+        box3.download_gate = None
+        box3.download_started = None
+        box3.download_500_remaining = 0
+        self.assertEqual(page3.get_by_test_id("error-banner").is_visible(), False)
+        self.assertNotEqual(page3.get_by_test_id("latest-fixture-id").inner_text(), "healthy_backup")
+
+        # JS-04: Interrupted download shows Download Interrupted + NOT VERIFIED (never green Present/0 RAW TOKENS)
+        env4 = self._start_stack()
+        app4 = env4["app"]
+        app4.ledger.create_run("run_int_dl", "owner", "ghost_wal_cp", "f_ghost")  # type: ignore[attr-defined]
+        app4.ledger.mark_downloading("run_int_dl")  # type: ignore[attr-defined]
+        app4.ledger.reconcile_orphans_on_startup()  # type: ignore[attr-defined]
+        page4 = self._new_page()
+        page4.goto(env4["url"], wait_until="networkidle")  # type: ignore[arg-type]
+        self.assertEqual(page4.get_by_test_id("box-upload-card").get_attribute("data-state"), "fail")
+        self.assertIn("Interrupted", page4.get_by_test_id("box-upload-value").inner_text())
+        self.assertEqual(page4.get_by_test_id("keyless-audit-status").get_attribute("data-state"), "idle")
+        self.assertIn("NOT VERIFIED", page4.get_by_test_id("keyless-audit-status").inner_text())
+
+        # JS-05 & JS-07: 429 adopts newer server latest_run & delete-check success preserves drill 429 error
+        env5 = self._start_stack(rate_limit_per_min=1)
+        app5 = env5["app"]
+        app5.run_drill_sync("ghost_wal_cp", "owner")  # type: ignore[attr-defined]
+        page5 = self._new_page()
+        page5.goto(env5["url"], wait_until="networkidle")  # type: ignore[arg-type]
+        self.assertIn("STALE_DATA_LOSS", page5.get_by_test_id("verdict-status").inner_text())
+        # Visitor B runs Healthy and exhausts anonymous quota
+        newer_ok = app5.run_drill_sync("healthy_backup", "owner")  # type: ignore[attr-defined]
+        app5._drill_limiter.allow()  # type: ignore[attr-defined]
+        # Trigger 429 on A -> hero updates to newer_ok PASS
+        page5.get_by_test_id("run-drill-btn").click()
+        page5.wait_for_function(
+            """(rid) => document.querySelector('[data-testid="latest-run-id"]')?.textContent === rid""",
+            arg=newer_ok["run_id"],
+            timeout=5000,
+        )
+        self.assertIn("PASS", page5.get_by_test_id("verdict-status").inner_text())
+        self.assertIn("Rate limit", page5.get_by_test_id("error-banner").inner_text())
+        # Delete-check succeeding must NOT clear the active drill 429 error (JS-07)
+        page5.get_by_test_id("delete-check-btn").click()
+        page5.wait_for_function(
+            """() => document.querySelector('[data-testid="delete-check-status"]')?.textContent.includes('PROTECTED')""",
+            timeout=5000,
+        )
+        self.assertIn("Rate limit", page5.get_by_test_id("error-banner").inner_text())
+
+        # JS-06 & JS-08: Non-terminal latest_run on init resumes read-only poll; Space keeps keyboard focus on pill
+        env6 = self._start_stack()
+        box6: _ProgrammableBoxGateway = env6["box"]  # type: ignore[assignment]
+        app6 = env6["app"]
+        gate6 = threading.Event()
+        started6 = threading.Event()
+        box6.download_gate = gate6
+        box6.download_started = started6
+        # Start background drill on server before visitor opens page
+        app6.trigger_anonymous_drill("healthy_backup")  # type: ignore[attr-defined]
+        self.assertTrue(started6.wait(timeout=5.0))
+        page6 = self._new_page()
+        page6.goto(env6["url"], wait_until="domcontentloaded")  # type: ignore[arg-type]
+        # Release download -> passive visitor automatically polls GET /api/runs/<id> to terminal PASS (JS-06)
+        gate6.set()
+        page6.wait_for_function(
+            """() => document.querySelector('[data-testid="verdict-status"]')?.textContent.includes('PASS')""",
+            timeout=8000,
+        )
+        box6.download_gate = None
+        box6.download_started = None
+        # Check JS-08 ARIA group role & keyboard focus retention after Space selection
+        self.assertEqual(page6.get_by_test_id("fixture-list").get_attribute("role"), "group")
+        pill = page6.get_by_test_id("fixture-pill-healthy_backup")
+        pill.focus()
+        page6.keyboard.press("Space")
+        focused_tid = page6.evaluate("() => document.activeElement?.getAttribute('data-testid')")
+        self.assertEqual(focused_tid, "fixture-pill-healthy_backup")
 
 
 if __name__ == "__main__":

@@ -7,6 +7,7 @@ const TERMINAL_LIFECYCLES = new Set([
 ]);
 const POLL_INTERVAL_MS = 120;
 const POLL_TIMEOUT_MS = 45000;
+const REQUEST_TIMEOUT_MS = 15000;
 
 const FIXTURE_DEFAULTS = [
   {
@@ -48,7 +49,7 @@ export function buildSeededReplayRun() {
     egress_blocked: null,
     policy_immutable_403: null,
     delete_protection_status: null,
-    keyless_env_token_count: 0,
+    keyless_env_token_count: null,
     stage_timings_ms: { download_ms: null, drill_ms: null, upload_ms: null, total_ms: null },
     gateway_summary: { http_status: null, attribution: null },
     drill_reachability: { dns_ok: null, tcp_ok: null, health_ok: null, connect_ms: null },
@@ -139,6 +140,7 @@ function createReceiptAnchor(href, testId, label) {
 const state = {
   fixtures: [...FIXTURE_DEFAULTS],
   selectedFixtureId: "ghost_wal_cp",
+  userSelectedFixture: false,
   activeRun: null,
   latestUploadedBoxRun: null,
   boxReceiptsFolderUrl: null,
@@ -147,10 +149,16 @@ const state = {
   drillLifecycle: null,
   drillErrorStage: null,
   drillSeq: 0,
+  drillAbortController: null,
   deleteCheckLoading: false,
   deleteCheck: null,
   deleteSeq: 0,
-  errorMessage: null,
+  deleteAbortController: null,
+  errors: {
+    init: null,
+    drill: null,
+    deleteCheck: null,
+  },
 };
 
 const dom = {
@@ -199,8 +207,9 @@ const dom = {
 };
 
 function renderErrorBanner() {
-  if (state.errorMessage) {
-    dom.errorBanner.textContent = state.errorMessage;
+  const messages = [state.errors.drill, state.errors.deleteCheck, state.errors.init].filter(Boolean);
+  if (messages.length > 0) {
+    dom.errorBanner.textContent = messages.join(" | ");
     dom.errorBanner.hidden = false;
   } else {
     dom.errorBanner.textContent = "";
@@ -209,27 +218,45 @@ function renderErrorBanner() {
 }
 
 function renderFixturePills() {
-  dom.fixtureList.replaceChildren();
+  const existingButtons = new Map(
+    Array.from(dom.fixtureList.querySelectorAll("button[data-fixture-id]")).map((btn) => [
+      btn.dataset.fixtureId,
+      btn,
+    ])
+  );
+  const nextIds = new Set(state.fixtures.map((f) => f.fixture_id));
+  for (const [fid, btn] of existingButtons.entries()) {
+    if (!nextIds.has(fid)) {
+      btn.remove();
+      existingButtons.delete(fid);
+    }
+  }
   for (const fixture of state.fixtures) {
     const isSelected = fixture.fixture_id === state.selectedFixtureId;
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = isSelected ? "fixture-pill is-selected" : "fixture-pill";
-    btn.dataset.testid = `fixture-pill-${fixture.fixture_id}`;
-    btn.dataset.fixtureId = fixture.fixture_id;
+    let btn = existingButtons.get(fixture.fixture_id);
+    if (!btn) {
+      btn = document.createElement("button");
+      btn.type = "button";
+      btn.dataset.testid = `fixture-pill-${fixture.fixture_id}`;
+      btn.dataset.fixtureId = fixture.fixture_id;
+      const name = document.createElement("span");
+      name.className = "fixture-name";
+      const desc = document.createElement("span");
+      desc.className = "fixture-desc";
+      btn.append(name, desc);
+      dom.fixtureList.append(btn);
+    }
+    btn.classList.add("fixture-pill");
+    btn.classList.toggle("is-selected", isSelected);
     btn.setAttribute("aria-pressed", isSelected ? "true" : "false");
-
-    const name = document.createElement("span");
-    name.className = "fixture-name";
-    name.textContent = fixture.label || fixture.fixture_id;
-
-    const desc = document.createElement("span");
-    desc.className = "fixture-desc";
-    desc.textContent = fixture.description || "";
-
-    btn.append(name, desc);
-    btn.addEventListener("click", () => handleFixtureSelect(fixture.fixture_id));
-    dom.fixtureList.append(btn);
+    const nameEl = btn.querySelector(".fixture-name");
+    const descEl = btn.querySelector(".fixture-desc");
+    if (nameEl) {
+      nameEl.textContent = fixture.label || fixture.fixture_id;
+    }
+    if (descEl) {
+      descEl.textContent = fixture.description || "";
+    }
   }
 }
 
@@ -251,14 +278,29 @@ function renderVerdictHero(run) {
   dom.latestFixtureId.textContent = run.fixture_id ?? "ghost_wal_cp";
   dom.latestCapturedAt.textContent = run.captured_at ?? "No live run recorded yet";
 
-  // 1. Box Upload card
-  const downloadFailed = run.lifecycle_status === "failed" && run.error_stage === "downloading";
-  dom.boxUploadCard.dataset.state = downloadFailed ? "fail" : "pass";
-  dom.boxUploadMark.textContent = downloadFailed ? "✗" : "✓";
-  dom.boxUploadValue.textContent = downloadFailed ? "Download Failed" : "Present on Box";
-  dom.boxUploadDetail.textContent = downloadFailed
-    ? "Box Connector fetch failed"
-    : `Synthetic fixture · ${run.fixture_id ?? "ghost_wal_cp"}`;
+  // 1. Box Upload card (distinguish pass / fail / unknown honestly)
+  const downloadNotDone =
+    (run.lifecycle_status === "failed" || run.lifecycle_status === "interrupted") &&
+    (run.error_stage === "downloading" || run.error_stage === "created" || run.error_stage === null);
+  const downloadInProgress =
+    run.lifecycle_status === "created" || run.lifecycle_status === "downloading";
+  if (downloadNotDone) {
+    dom.boxUploadCard.dataset.state = "fail";
+    dom.boxUploadMark.textContent = "✗";
+    dom.boxUploadValue.textContent =
+      run.lifecycle_status === "interrupted" ? "Download Interrupted" : "Download Failed";
+    dom.boxUploadDetail.textContent = "Box Connector fetch did not complete";
+  } else if (downloadInProgress) {
+    dom.boxUploadCard.dataset.state = "warn";
+    dom.boxUploadMark.textContent = "?";
+    dom.boxUploadValue.textContent = "Fetching from Box…";
+    dom.boxUploadDetail.textContent = `Box Connector reading ${run.fixture_id ?? "fixture"}`;
+  } else {
+    dom.boxUploadCard.dataset.state = "pass";
+    dom.boxUploadMark.textContent = "✓";
+    dom.boxUploadValue.textContent = "Present on Box";
+    dom.boxUploadDetail.textContent = `Synthetic fixture · ${run.fixture_id ?? "ghost_wal_cp"}`;
+  }
 
   // 2. PRAGMA integrity_check card
   if (run.integrity_ok === true) {
@@ -418,16 +460,23 @@ function renderSecurityProofs(run) {
     dom.policyImmutableValue.textContent = "Run live drill to inspect";
   }
 
-  // 3. Keyless audit
+  // 3. Keyless audit (green ONLY when a live run explicitly measured 0 raw tokens)
   const tokenCount = run.keyless_env_token_count;
-  if (tokenCount === 0 || tokenCount === null || tokenCount === undefined) {
+  if (tokenCount === 0 && run.execution_mode !== "SEEDED_REPLAY") {
     dom.keylessAuditStatus.dataset.state = "pass";
     dom.keylessAuditStatus.textContent = "0 RAW TOKENS";
     dom.keylessTokenCount.textContent = "0 raw Box tokens in env";
-  } else {
+  } else if (typeof tokenCount === "number" && tokenCount > 0) {
     dom.keylessAuditStatus.dataset.state = "fail";
     dom.keylessAuditStatus.textContent = `${tokenCount} ENV TOKENS`;
     dom.keylessTokenCount.textContent = `${tokenCount} Box token vars found in env`;
+  } else {
+    dom.keylessAuditStatus.dataset.state = "idle";
+    dom.keylessAuditStatus.textContent = "NOT VERIFIED";
+    dom.keylessTokenCount.textContent =
+      run.execution_mode === "SEEDED_REPLAY"
+        ? "Run live drill to inspect"
+        : "Env audit not measured on this run";
   }
 }
 
@@ -461,63 +510,221 @@ function render() {
 }
 
 function handleFixtureSelect(fixtureId) {
+  state.userSelectedFixture = true;
   state.selectedFixtureId = fixtureId;
-  state.errorMessage = null;
+
+  state.drillSeq += 1;
+  if (state.drillAbortController) {
+    state.drillAbortController.abort("fixture_switched");
+    state.drillAbortController = null;
+  }
+  state.drillLoading = false;
+  state.drillLifecycle = null;
+  state.drillErrorStage = null;
+  state.errors.drill = null;
+
   state.deleteSeq += 1;
+  if (state.deleteAbortController) {
+    state.deleteAbortController.abort("fixture_switched");
+    state.deleteAbortController = null;
+  }
   state.deleteCheckLoading = false;
   state.deleteCheck = null;
+  state.errors.deleteCheck = null;
   render();
 }
 
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+function sleep(ms, signal) {
+  return new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve();
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    function onAbort() {
+      clearTimeout(timer);
+      resolve();
+    }
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
-async function fetchStatusPayload() {
-  const res = await fetch("/status.json", { cache: "no-store" });
+async function fetchJsonWithTimeout(url, options, timeoutMs, externalSignal) {
+  const controller = new AbortController();
+  let timedOut = false;
+  const onExternalAbort = () => controller.abort(externalSignal?.reason ?? "aborted");
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort(externalSignal.reason ?? "aborted");
+    } else {
+      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+  }
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort("timeout");
+  }, Math.max(1, timeoutMs));
+  try {
+    const res = await fetch(url, { ...(options ?? {}), signal: controller.signal });
+    const jsonPromise = res.json().catch(() => ({}));
+    const payload = await Promise.race([
+      jsonPromise,
+      new Promise((_, reject) => {
+        if (controller.signal.aborted) {
+          reject(new DOMException("Aborted", "AbortError"));
+          return;
+        }
+        controller.signal.addEventListener(
+          "abort",
+          () => reject(new DOMException("Aborted", "AbortError")),
+          { once: true }
+        );
+      }),
+    ]);
+    return { res, payload };
+  } catch (err) {
+    if (timedOut) {
+      const timeoutErr = new Error("Request timed out");
+      timeoutErr.code = "TIMEOUT";
+      throw timeoutErr;
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    externalSignal?.removeEventListener("abort", onExternalAbort);
+  }
+}
+
+async function fetchStatusPayload(timeoutMs = REQUEST_TIMEOUT_MS) {
+  const { res, payload } = await fetchJsonWithTimeout(
+    "/status.json",
+    { cache: "no-store" },
+    timeoutMs
+  );
   if (!res.ok) {
     throw new Error(`status HTTP ${res.status}`);
   }
-  return res.json();
+  return payload;
+}
+
+async function pollRunUntilTerminal(runId, mySeq, controller, { setLoading }) {
+  const deadline = Date.now() + POLL_TIMEOUT_MS;
+  while (Date.now() < deadline) {
+    if (mySeq !== state.drillSeq || controller.signal.aborted) {
+      return "aborted";
+    }
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      break;
+    }
+    const stepTimeout = Math.max(100, Math.min(REQUEST_TIMEOUT_MS, remaining));
+    let pollRes;
+    let run;
+    try {
+      const fetched = await fetchJsonWithTimeout(
+        `/api/runs/${encodeURIComponent(runId)}`,
+        { cache: "no-store" },
+        stepTimeout,
+        controller.signal
+      );
+      pollRes = fetched.res;
+      run = fetched.payload;
+    } catch (err) {
+      if (mySeq !== state.drillSeq || controller.signal.aborted) {
+        return "aborted";
+      }
+      if (err?.code === "TIMEOUT" && Date.now() >= deadline) {
+        break;
+      }
+      throw err;
+    }
+    if (mySeq !== state.drillSeq || controller.signal.aborted) {
+      return "aborted";
+    }
+    if (pollRes.ok && run && typeof run === "object") {
+      state.drillLifecycle = run.lifecycle_status;
+      state.drillErrorStage = run.error_stage ?? null;
+      if (TERMINAL_LIFECYCLES.has(run.lifecycle_status)) {
+        state.activeRun = run;
+        if (run.lifecycle_status === "failed" || run.lifecycle_status === "interrupted") {
+          state.errors.drill = `Restore drill ${run.lifecycle_status} during ${run.error_stage ?? "execution"}. Inspect /status.json or retry.`;
+        }
+        if (setLoading) {
+          state.drillLoading = false;
+        }
+        render();
+        return "terminal";
+      }
+      render();
+    }
+    const waitMs = Math.min(POLL_INTERVAL_MS, Math.max(0, deadline - Date.now()));
+    if (waitMs <= 0) {
+      break;
+    }
+    await sleep(waitMs, controller.signal);
+  }
+  return "timeout";
 }
 
 async function runLiveDrill() {
   if (state.drillLoading) {
     return;
   }
+  if (state.drillAbortController) {
+    state.drillAbortController.abort("superseded");
+  }
+  const controller = new AbortController();
+  state.drillAbortController = controller;
   state.drillSeq += 1;
   const mySeq = state.drillSeq;
-  state.errorMessage = null;
+  state.errors.drill = null;
   state.drillLoading = true;
   state.drillLifecycle = "created";
   state.drillErrorStage = null;
   render();
 
   try {
-    const res = await fetch("/api/drills", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ fixture_id: state.selectedFixtureId }),
-    });
-    const payload = await res.json().catch(() => ({}));
+    const { res, payload } = await fetchJsonWithTimeout(
+      "/api/drills",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ fixture_id: state.selectedFixtureId }),
+      },
+      REQUEST_TIMEOUT_MS,
+      controller.signal
+    );
     if (mySeq !== state.drillSeq) {
       return;
     }
 
     if (res.status === 429) {
       const retryAfter = payload.retry_after_seconds ?? res.headers.get("Retry-After") ?? 60;
-      if (!state.activeRun && payload.latest_run) {
-        state.activeRun = payload.latest_run;
+      if (payload.latest_run && typeof payload.latest_run === "object") {
+        if (TERMINAL_LIFECYCLES.has(payload.latest_run.lifecycle_status)) {
+          state.activeRun = payload.latest_run;
+          state.drillLifecycle = null;
+          state.drillErrorStage = null;
+        } else if (!state.activeRun) {
+          state.activeRun = payload.latest_run;
+          state.drillLifecycle = payload.latest_run.lifecycle_status;
+        } else {
+          state.drillLifecycle = null;
+        }
+      } else {
+        state.drillLifecycle = null;
       }
-      state.errorMessage = `Rate limit reached — retry in ${retryAfter}s. Last persisted run remains shown below.`;
-      state.drillLifecycle = null;
+      state.errors.drill = `Rate limit reached — retry in ${retryAfter}s. Last persisted run remains shown below.`;
       state.drillLoading = false;
       render();
       return;
     }
 
     if (!res.ok || !payload.run_id) {
-      state.errorMessage = `Unable to start restore drill (HTTP ${res.status}). Check /status.json or retry.`;
+      state.errors.drill = `Unable to start restore drill (HTTP ${res.status}). Check /status.json or retry.`;
       state.drillLifecycle = null;
       state.drillLoading = false;
       render();
@@ -528,50 +735,32 @@ async function runLiveDrill() {
     state.drillLifecycle = payload.lifecycle_status ?? "created";
     render();
 
-    const deadline = Date.now() + POLL_TIMEOUT_MS;
-    while (Date.now() < deadline) {
-      if (mySeq !== state.drillSeq) {
-        return;
-      }
-      const pollRes = await fetch(`/api/runs/${encodeURIComponent(runId)}`, { cache: "no-store" });
-      if (mySeq !== state.drillSeq) {
-        return;
-      }
-      if (pollRes.ok) {
-        const run = await pollRes.json();
-        state.drillLifecycle = run.lifecycle_status;
-        state.drillErrorStage = run.error_stage ?? null;
-        if (TERMINAL_LIFECYCLES.has(run.lifecycle_status)) {
-          state.activeRun = run;
-          if (run.lifecycle_status === "failed" || run.lifecycle_status === "interrupted") {
-            state.errorMessage = `Restore drill ${run.lifecycle_status} during ${run.error_stage ?? "execution"}. Inspect /status.json or retry.`;
-          }
-          state.drillLoading = false;
-          render();
-          return;
-        }
-        render();
-      }
-      await sleep(POLL_INTERVAL_MS);
-    }
-
-    if (mySeq === state.drillSeq) {
-      state.errorMessage = `Drill polling timed out after 45s for ${runId}. Click Run Live Restore Drill to retry or inspect /status.json.`;
+    const outcome = await pollRunUntilTerminal(runId, mySeq, controller, { setLoading: true });
+    if (outcome === "timeout" && mySeq === state.drillSeq) {
+      state.errors.drill = `Drill polling timed out after 45s for ${runId}. Click Run Live Restore Drill to retry or inspect /status.json.`;
       state.drillLifecycle = null;
       state.drillLoading = false;
       render();
     }
-  } catch (_err) {
+  } catch (err) {
     if (mySeq === state.drillSeq) {
-      state.errorMessage = "Network error contacting keeper service. Retry when connectivity returns.";
+      state.errors.drill =
+        err?.code === "TIMEOUT"
+          ? "Restore drill request timed out. Click Run Live Restore Drill to retry or inspect /status.json."
+          : "Network error contacting keeper service. Retry when connectivity returns.";
       state.drillLifecycle = null;
       state.drillLoading = false;
       render();
     }
   } finally {
-    if (mySeq === state.drillSeq && state.drillLoading) {
-      state.drillLoading = false;
-      render();
+    if (mySeq === state.drillSeq) {
+      if (state.drillAbortController === controller) {
+        state.drillAbortController = null;
+      }
+      if (state.drillLoading) {
+        state.drillLoading = false;
+        render();
+      }
     }
   }
 }
@@ -580,19 +769,28 @@ async function runDeleteProtectionCheck() {
   if (state.deleteCheckLoading) {
     return;
   }
+  if (state.deleteAbortController) {
+    state.deleteAbortController.abort("superseded");
+  }
+  const controller = new AbortController();
+  state.deleteAbortController = controller;
   state.deleteSeq += 1;
   const mySeq = state.deleteSeq;
   state.deleteCheckLoading = true;
-  state.errorMessage = null;
+  state.errors.deleteCheck = null;
   render();
 
   try {
-    const res = await fetch("/api/delete-check", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ fixture_id: state.selectedFixtureId }),
-    });
-    const payload = await res.json().catch(() => ({}));
+    const { res, payload } = await fetchJsonWithTimeout(
+      "/api/delete-check",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ fixture_id: state.selectedFixtureId }),
+      },
+      REQUEST_TIMEOUT_MS,
+      controller.signal
+    );
     if (mySeq !== state.deleteSeq) {
       return;
     }
@@ -604,7 +802,7 @@ async function runDeleteProtectionCheck() {
         http_status: 429,
         attribution: "unknown",
       };
-      state.errorMessage = `Rate limit reached for delete-protection check — retry in ${retryAfter}s.`;
+      state.errors.deleteCheck = `Rate limit reached for delete-protection check — retry in ${retryAfter}s.`;
     } else if (!res.ok) {
       state.deleteCheck = {
         fixture_id: state.selectedFixtureId,
@@ -612,7 +810,7 @@ async function runDeleteProtectionCheck() {
         http_status: res.status,
         attribution: "unknown",
       };
-      state.errorMessage = `Delete protection probe returned UNVERIFIED (HTTP ${res.status}). Retry to re-check gateway policy.`;
+      state.errors.deleteCheck = `Delete protection probe returned UNVERIFIED (HTTP ${res.status}). Retry to re-check gateway policy.`;
     } else {
       const verifiedStatus = payload.status === "PROTECTED" ? "PROTECTED" : "UNVERIFIED";
       state.deleteCheck = {
@@ -623,12 +821,12 @@ async function runDeleteProtectionCheck() {
       };
       if (verifiedStatus === "UNVERIFIED") {
         const codeLabel = payload.http_status ? `HTTP ${payload.http_status}` : "timeout/error";
-        state.errorMessage = `Delete protection check returned UNVERIFIED (${codeLabel}). Gateway refusal was not verified — use Retry to re-probe.`;
+        state.errors.deleteCheck = `Delete protection check returned UNVERIFIED (${codeLabel}). Gateway refusal was not verified — use Retry to re-probe.`;
       } else {
-        state.errorMessage = null;
+        state.errors.deleteCheck = null;
       }
     }
-  } catch (_err) {
+  } catch (err) {
     if (mySeq === state.deleteSeq) {
       state.deleteCheck = {
         fixture_id: state.selectedFixtureId,
@@ -636,10 +834,16 @@ async function runDeleteProtectionCheck() {
         http_status: null,
         attribution: "unknown",
       };
-      state.errorMessage = "Delete protection check returned UNVERIFIED (network error). Use Retry to re-probe.";
+      state.errors.deleteCheck =
+        err?.code === "TIMEOUT"
+          ? "Delete protection check timed out (UNVERIFIED). Use Retry to re-probe."
+          : "Delete protection check returned UNVERIFIED (network error). Use Retry to re-probe.";
     }
   } finally {
     if (mySeq === state.deleteSeq) {
+      if (state.deleteAbortController === controller) {
+        state.deleteAbortController = null;
+      }
       state.deleteCheckLoading = false;
       render();
     }
@@ -647,33 +851,68 @@ async function runDeleteProtectionCheck() {
 }
 
 async function init() {
+  // Wire interactive controls immediately before any network fetch settles.
+  dom.fixtureList.addEventListener("click", (event) => {
+    const btn = event.target.closest("button[data-fixture-id]");
+    if (btn && btn.dataset.fixtureId) {
+      handleFixtureSelect(btn.dataset.fixtureId);
+    }
+  });
   dom.runDrillBtn.addEventListener("click", runLiveDrill);
   dom.deleteCheckBtn.addEventListener("click", runDeleteProtectionCheck);
   dom.deleteRetryBtn.addEventListener("click", runDeleteProtectionCheck);
+  render();
+
+  const initDrillSeq = state.drillSeq;
 
   try {
-    const [status, fixturesPayload] = await Promise.all([
-      fetchStatusPayload(),
-      fetch("/api/fixtures", { cache: "no-store" })
-        .then((r) => (r.ok ? r.json() : { fixtures: FIXTURE_DEFAULTS }))
-        .catch(() => ({ fixtures: FIXTURE_DEFAULTS })),
-    ]);
-
-    if (Array.isArray(fixturesPayload.fixtures) && fixturesPayload.fixtures.length > 0) {
-      state.fixtures = fixturesPayload.fixtures;
-      if (!state.fixtures.some((f) => f.fixture_id === state.selectedFixtureId)) {
-        state.selectedFixtureId = state.fixtures[0].fixture_id;
-      }
-    }
-
-    state.activeRun = status.latest_run ?? null;
+    const status = await fetchStatusPayload(REQUEST_TIMEOUT_MS);
     state.latestUploadedBoxRun = status.latest_uploaded_box_run ?? null;
     state.boxReceiptsFolderUrl = status.box_receipts_folder_url ?? null;
     state.schedule = status.schedule ?? null;
+    state.errors.init = null;
+
+    // Never overwrite a user-triggered drill that started while /status.json was in flight.
+    if (state.drillSeq === initDrillSeq && !state.drillLoading) {
+      state.activeRun = status.latest_run ?? null;
+      const latest = status.latest_run;
+      if (latest && latest.run_id && !TERMINAL_LIFECYCLES.has(latest.lifecycle_status)) {
+        state.drillLifecycle = latest.lifecycle_status;
+        render();
+        const controller = new AbortController();
+        state.drillAbortController = controller;
+        try {
+          const outcome = await pollRunUntilTerminal(latest.run_id, initDrillSeq, controller, {
+            setLoading: false,
+          });
+          if (outcome === "terminal" && state.drillSeq === initDrillSeq) {
+            try {
+              const refreshed = await fetchStatusPayload(REQUEST_TIMEOUT_MS);
+              if (state.drillSeq === initDrillSeq) {
+                state.latestUploadedBoxRun = refreshed.latest_uploaded_box_run ?? state.latestUploadedBoxRun;
+                state.schedule = refreshed.schedule ?? state.schedule;
+                render();
+              }
+            } catch (_refreshErr) {
+              // Keep terminal run already rendered.
+            }
+          }
+        } catch (_pollErr) {
+          // Leave snapshot visible if background read-only poll fails.
+        } finally {
+          if (state.drillAbortController === controller) {
+            state.drillAbortController = null;
+          }
+        }
+        return;
+      }
+    }
     render();
   } catch (_err) {
-    state.errorMessage = "Unable to load /status.json — displaying offline SEEDED_REPLAY preview.";
-    render();
+    if (state.drillSeq === initDrillSeq && !state.activeRun) {
+      state.errors.init = "Unable to load /status.json — displaying offline SEEDED_REPLAY preview.";
+      render();
+    }
   }
 }
 

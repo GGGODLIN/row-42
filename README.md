@@ -89,7 +89,7 @@ python3 scripts/repro_local.py
 
 This generates the 3 synthetic SQLite WAL fixtures in a temporary directory, starts an isolated loopback `drill` server, executes all 3 restore drills, and prints the exact `STALE_DATA_LOSS` (`41/42` rows, `89` days behind despite `8,192 B` and `PRAGMA integrity_check = ok`), `PASS`, and `CORRUPT` verdicts.
 
-### Run the Automated Test Suite (24 Tests, Conditional PBT `P1–P5` + Playwright UI)
+### Run the Automated Test Suite (29 Tests, Conditional PBT `P1–P5` + Playwright UI)
 
 ```bash
 python3 -W error::ResourceWarning -m unittest discover -s tests -v

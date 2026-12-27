@@ -48,14 +48,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--next-run-at", default=None, help="Optional scheduled next_run_at ISO timestamp")
     args = parser.parse_args(argv)
 
-    ledger = RunsLedger(args.db)
+    if not args.db.is_file():
+        print(f"Error: ledger database not found: {args.db}", file=sys.stderr)
+        return 2
+
+    ledger = RunsLedger(args.db, read_only=True)
     try:
-        latest = ledger.get_latest_run()
-        latest_uploaded = ledger.get_latest_uploaded_box_run()
-        schedule = ledger.get_schedule_summary(next_run_at=args.next_run_at)
-        pending_reconcile = ledger.list_pending_upload_reconciliations()
+        snap = ledger.get_status_snapshot(next_run_at=args.next_run_at)
+        latest_del = ledger.get_latest_delete_check()
     finally:
         ledger.close()
+
+    latest = snap["latest_run"]
+    latest_uploaded = snap["latest_uploaded_box_run"]
+    schedule = snap["schedule"]
+    pending_reconcile = snap["pending_upload_reconciliations"]
 
     pub_status = to_public_status(
         service_status="ok",
@@ -72,6 +79,13 @@ def main(argv: list[str] | None = None) -> int:
         f"last_success_at={sched['last_success_at']}"
     )
     print(f"pending_upload_reconciliations: {len(pending_reconcile)}")
+    if latest_del is not None:
+        print(
+            f"latest_delete_check: fixture={latest_del['fixture_id']} "
+            f"status={latest_del['status']} http_status={latest_del['http_status']} "
+            f"request_id={latest_del['request_id']} attribution={latest_del['attribution']} "
+            f"checked_at={latest_del['checked_at']}"
+        )
 
     if latest is None:
         print("latest_run: none (no runs recorded yet)")
@@ -81,6 +95,8 @@ def main(argv: list[str] | None = None) -> int:
     timings = rec["stage_timings_ms"]
     gw = rec["gateway_summary"]
     reach = rec["drill_reachability"]
+    raw_gw = latest.get("gateway_summary") or {}
+    raw_reach = latest.get("drill_reachability") or {}
     print(f"run_id: {rec['run_id']}")
     print(
         f"state: lifecycle={rec['lifecycle_status']} trigger={rec['trigger_source']} "
@@ -91,10 +107,25 @@ def main(argv: list[str] | None = None) -> int:
         f"timings_ms: download={timings['download_ms']} drill={timings['drill_ms']} "
         f"upload={timings['upload_ms']} total={timings['total_ms']}"
     )
-    print(f"gateway: http_status={gw['http_status']} attribution={gw['attribution']}")
+    print(
+        f"gateway: http_status={gw['http_status']} attribution={gw['attribution']} "
+        f"request_id={raw_gw.get('request_id')}"
+    )
+    if isinstance(raw_gw.get("download"), dict) or isinstance(raw_gw.get("upload"), dict):
+        dl_gw = raw_gw.get("download") or {}
+        up_gw = raw_gw.get("upload") or {}
+        print(
+            f"gateway_stages: download=(status={dl_gw.get('http_status')}, req={dl_gw.get('request_id')}, "
+            f"attr={dl_gw.get('attribution')}) "
+            f"upload=(status={up_gw.get('http_status')}, req={up_gw.get('request_id')}, "
+            f"attr={up_gw.get('attribution')})"
+        )
     print(
         f"drill_reachability: dns_ok={reach['dns_ok']} tcp_ok={reach['tcp_ok']} "
-        f"health_ok={reach['health_ok']} connect_ms={reach['connect_ms']}"
+        f"health_ok={reach['health_ok']} connect_ms={reach['connect_ms']} "
+        f"dns_ms={raw_reach.get('dns_ms')} health_ms={raw_reach.get('health_ms')} "
+        f"health_http={raw_reach.get('health_http_status')} drill_ms={raw_reach.get('drill_ms')} "
+        f"drill_http={raw_reach.get('drill_http_status')}"
     )
     print(f"next_check: {_next_check_hint(rec)}")
     return 0

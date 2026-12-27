@@ -15,7 +15,7 @@ import time
 import unittest
 from pathlib import Path
 
-from row42.drill_server import DrillServerConfig, create_drill_server
+from row42.drill_server import DrillServerConfig, _probe_egress, create_drill_server
 from row42.fixtures import generate_fixtures
 
 
@@ -185,9 +185,83 @@ class Ticket02FixturesAndDrillTests(unittest.TestCase):
 
             # Temp directories cleaned up after every run
             self.assertEqual(list(self.work_root.iterdir()), [])
+
+            # Leading-dash run_id must be passed safely as --run-id=<val> (PY-15)
+            status, obs_dash = _http_request(
+                host,
+                port,
+                "POST",
+                "/drill",
+                body=healthy_bytes,
+                headers={"X-Row42-Run-Id": "-trial"},
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(obs_dash["run_id"], "-trial")
+            self.assertEqual(obs_dash["row_count"], 42)
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_concurrent_same_run_id_isolated_and_connection_refused_not_egress_blocked(self) -> None:
+        fixtures_dir = self.tmp_path / "fixtures"
+        generate_fixtures(fixtures_dir)
+        healthy_bytes = (fixtures_dir / "healthy_backup.db").read_bytes()
+        ghost_bytes = (fixtures_dir / "ghost_wal_cp.db").read_bytes()
+
+        # PY-04: Concurrent requests carrying identical run_id must never delete or corrupt each other's work dir.
+        cfg = DrillServerConfig(
+            host="127.0.0.1",
+            port=0,
+            work_root=self.work_root,
+            timeout_seconds=10.0,
+            egress_probe_host="nonexistent.row42.invalid",
+            egress_probe_port=443,
+            policy_probe_cmd=None,
+        )
+        server = create_drill_server(cfg)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            host, port = server.server_address
+            results: dict[str, tuple[int, dict[str, object]]] = {}
+            barrier = threading.Barrier(2)
+
+            def _call(name: str, payload: bytes) -> None:
+                barrier.wait()
+                results[name] = _http_request(
+                    host,
+                    port,
+                    "POST",
+                    "/drill",
+                    body=payload,
+                    headers={"X-Row42-Run-Id": "shared_run_id_01"},
+                )
+
+            t1 = threading.Thread(target=_call, args=("healthy", healthy_bytes))
+            t2 = threading.Thread(target=_call, args=("ghost", ghost_bytes))
+            t1.start()
+            t2.start()
+            t1.join()
+            t2.join()
+
+            self.assertEqual(results["healthy"][0], 200, results["healthy"])
+            self.assertEqual(results["ghost"][0], 200, results["ghost"])
+            self.assertEqual(results["healthy"][1]["row_count"], 42)
+            self.assertEqual(results["ghost"][1]["row_count"], 41)
+            self.assertEqual(list(self.work_root.iterdir()), [])
+        finally:
+            server.shutdown()
+            server.server_close()
+
+        # PY-07: TCP RST (ConnectionRefusedError) means host was reachable and must NOT report egress_blocked=True.
+        import socket as _socket
+
+        with _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM) as probe_sock:
+            probe_sock.bind(("127.0.0.1", 0))
+            unused_port = probe_sock.getsockname()[1]
+        blocked, detail = _probe_egress("127.0.0.1", unused_port)
+        self.assertFalse(blocked, f"ConnectionRefusedError must not report egress_blocked=True: {detail}")
+        self.assertIn("refused", detail.lower())
 
     def test_ac3_rejects_empty_bad_run_id_traversal_and_oversized_payload(self) -> None:
         cfg = DrillServerConfig(

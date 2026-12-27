@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
+import fcntl
 import json
+import os
 import re
 import sqlite3
 import threading
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from row42.drill_contract import DrillObservations
 from row42.verdict import VerdictResult
@@ -34,53 +39,186 @@ def receipt_filename_for(run_id: str) -> str:
     return f"receipt-{run_id}.json"
 
 
+def _advance_weekly_next_run(
+    next_run_at: str | None,
+    *,
+    last_attempt_at: str | None,
+    now_utc: dt.datetime | None = None,
+    tz_name: str = "America/Los_Angeles",
+) -> str | None:
+    """Advance a weekly schedule anchor in tz_name until strictly after max(now, last_attempt_at)."""
+    if not next_run_at:
+        return None
+    try:
+        anchor_utc = dt.datetime.fromisoformat(next_run_at.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if anchor_utc.tzinfo is None:
+        anchor_utc = anchor_utc.replace(tzinfo=dt.timezone.utc)
+    else:
+        anchor_utc = anchor_utc.astimezone(dt.timezone.utc)
+
+    floor_utc = now_utc if now_utc is not None else dt.datetime.now(dt.timezone.utc)
+    if last_attempt_at:
+        try:
+            last_dt = dt.datetime.fromisoformat(last_attempt_at.replace("Z", "+00:00"))
+            if last_dt.tzinfo is None:
+                last_dt = last_dt.replace(tzinfo=dt.timezone.utc)
+            else:
+                last_dt = last_dt.astimezone(dt.timezone.utc)
+            if last_dt > floor_utc:
+                floor_utc = last_dt
+        except ValueError:
+            pass
+
+    if anchor_utc > floor_utc:
+        return anchor_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    tz = ZoneInfo(tz_name)
+    anchor_local = anchor_utc.astimezone(tz)
+    wall_time = anchor_local.timetz().replace(tzinfo=None)
+    days_behind = max(0, (floor_utc - anchor_utc).days)
+    weeks = days_behind // 7
+    for step in range(weeks, weeks + 5):
+        cand_date = anchor_local.date() + dt.timedelta(days=7 * step)
+        cand_utc = dt.datetime.combine(cand_date, wall_time, tzinfo=tz).astimezone(dt.timezone.utc)
+        if cand_utc > floor_utc:
+            return cand_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+    return None
+
+
+def _merge_gateway_summary(
+    existing: dict[str, Any],
+    incoming: dict[str, Any] | None,
+    stage: str | None = None,
+) -> dict[str, Any]:
+    if incoming is None:
+        return existing
+    merged = dict(existing)
+    for key in ("http_status", "request_id", "attribution"):
+        if key in incoming:
+            merged[key] = incoming[key]
+    for sub in ("download", "upload"):
+        if isinstance(incoming.get(sub), dict):
+            merged[sub] = dict(incoming[sub])
+    if stage in ("download", "upload") and stage not in incoming:
+        merged[stage] = {
+            "http_status": incoming.get("http_status"),
+            "request_id": incoming.get("request_id"),
+            "attribution": incoming.get("attribution"),
+        }
+    return merged
+
+
 class RunsLedger:
     """Thread-safe single-table SQLite ledger enforcing monotonic run lifecycle transitions."""
 
-    def __init__(self, db_path: Path) -> None:
+    def __init__(self, db_path: Path, *, read_only: bool = False) -> None:
         self._db_path = Path(db_path)
-        self._db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._locks_dir = self._db_path.parent / f".{self._db_path.name}.locks"
+        self._read_only = read_only
         self._lock = threading.RLock()
-        self._conn = sqlite3.connect(self._db_path, check_same_thread=False)
+        if read_only:
+            if not self._db_path.is_file():
+                raise FileNotFoundError(f"ledger database not found: {self._db_path}")
+            self._conn = sqlite3.connect(
+                f"file:{self._db_path}?mode=ro",
+                uri=True,
+                check_same_thread=False,
+                isolation_level=None,
+            )
+            self._conn.row_factory = sqlite3.Row
+            with self._lock:
+                self._conn.execute("PRAGMA busy_timeout = 5000")
+            return
+
+        self._db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._conn = sqlite3.connect(
+            self._db_path,
+            check_same_thread=False,
+            isolation_level=None,
+        )
         self._conn.row_factory = sqlite3.Row
         with self._lock:
             self._conn.execute("PRAGMA journal_mode = WAL")
             self._conn.execute("PRAGMA busy_timeout = 5000")
-            self._conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS runs (
-                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
-                    run_id TEXT UNIQUE NOT NULL,
-                    lifecycle_status TEXT NOT NULL,
-                    trigger_source TEXT NOT NULL,
-                    execution_mode TEXT NOT NULL,
-                    fixture_id TEXT NOT NULL,
-                    box_file_id TEXT NOT NULL,
-                    box_file_version_id TEXT,
-                    box_file_sha1 TEXT,
-                    captured_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL,
-                    stage_timings_json TEXT NOT NULL,
-                    gateway_summary_json TEXT NOT NULL,
-                    drill_reachability_json TEXT NOT NULL,
-                    drill_observations_json TEXT,
-                    verdict TEXT,
-                    expected_row_count INTEGER,
-                    expected_max_id INTEGER,
-                    expected_newest_date TEXT,
-                    missing_rows INTEGER,
-                    lag_days INTEGER,
-                    upload_status TEXT NOT NULL,
-                    receipt_filename TEXT,
-                    box_receipt_file_id TEXT,
-                    delete_protection_status TEXT,
-                    keyless_env_token_count INTEGER,
-                    error_stage TEXT,
-                    error_detail TEXT
+            with self._write_tx():
+                self._conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS runs (
+                        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                        run_id TEXT UNIQUE NOT NULL,
+                        lifecycle_status TEXT NOT NULL,
+                        trigger_source TEXT NOT NULL,
+                        execution_mode TEXT NOT NULL,
+                        fixture_id TEXT NOT NULL,
+                        box_file_id TEXT NOT NULL,
+                        box_file_version_id TEXT,
+                        box_file_sha1 TEXT,
+                        captured_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL,
+                        stage_timings_json TEXT NOT NULL,
+                        gateway_summary_json TEXT NOT NULL,
+                        drill_reachability_json TEXT NOT NULL,
+                        drill_observations_json TEXT,
+                        verdict TEXT,
+                        expected_row_count INTEGER,
+                        expected_max_id INTEGER,
+                        expected_newest_date TEXT,
+                        missing_rows INTEGER,
+                        lag_days INTEGER,
+                        upload_status TEXT NOT NULL,
+                        receipt_filename TEXT,
+                        box_receipt_file_id TEXT,
+                        delete_protection_status TEXT,
+                        keyless_env_token_count INTEGER,
+                        error_stage TEXT,
+                        error_detail TEXT,
+                        owner_pid INTEGER
+                    )
+                    """
                 )
-                """
-            )
-            self._conn.commit()
+                existing_cols = {
+                    row["name"] for row in self._conn.execute("PRAGMA table_info(runs)").fetchall()
+                }
+                if "owner_pid" not in existing_cols:
+                    self._conn.execute("ALTER TABLE runs ADD COLUMN owner_pid INTEGER")
+                self._conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS delete_checks (
+                        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                        fixture_id TEXT NOT NULL,
+                        box_file_id TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        http_status INTEGER,
+                        request_id TEXT,
+                        attribution TEXT,
+                        checked_at TEXT NOT NULL
+                    )
+                    """
+                )
+
+    @contextlib.contextmanager
+    def _write_tx(self) -> Iterator[None]:
+        if self._read_only:
+            raise sqlite3.OperationalError("cannot write to read-only ledger")
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+            self._conn.execute("COMMIT")
+        except BaseException:
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
+            raise
+
+    @contextlib.contextmanager
+    def _read_tx(self) -> Iterator[None]:
+        self._conn.execute("BEGIN")
+        try:
+            yield
+        finally:
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
 
     def close(self) -> None:
         with self._lock:
@@ -151,20 +289,20 @@ class RunsLedger:
 
         now = captured_at or _utc_now_iso()
         if execution_mode is None:
-            execution_mode = "LIVE_DEMO_READONLY" if trigger_source == "anonymous_demo" else "LIVE_DEMO_READONLY"
+            execution_mode = "LIVE_DEMO_READONLY"
         upload_status = "skipped_by_policy" if trigger_source == "anonymous_demo" else "pending"
         empty_timings = {"download_ms": None, "drill_ms": None, "upload_ms": None, "total_ms": None}
         empty_gw = {"http_status": None, "attribution": None}
         empty_reach = {"dns_ok": None, "tcp_ok": None, "health_ok": None, "connect_ms": None}
 
-        with self._lock:
+        with self._lock, self._write_tx():
             self._conn.execute(
                 """
                 INSERT INTO runs (
                     run_id, lifecycle_status, trigger_source, execution_mode, fixture_id,
                     box_file_id, captured_at, updated_at, stage_timings_json,
-                    gateway_summary_json, drill_reachability_json, upload_status
-                ) VALUES (?, 'created', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    gateway_summary_json, drill_reachability_json, upload_status, owner_pid
+                ) VALUES (?, 'created', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     run_id,
@@ -178,23 +316,24 @@ class RunsLedger:
                     json.dumps(empty_gw),
                     json.dumps(empty_reach),
                     upload_status,
+                    os.getpid(),
                 ),
             )
-            self._conn.commit()
             return self._row_to_dict(self._require_row(run_id))  # type: ignore[return-value]
 
     def mark_downloading(self, run_id: str) -> dict[str, Any]:
-        with self._lock:
+        with self._lock, self._write_tx():
             row = self._require_row(run_id)
             if row["lifecycle_status"] != "created":
                 raise InvalidTransitionError(
                     f"cannot transition {run_id} from {row['lifecycle_status']} to downloading"
                 )
-            self._conn.execute(
-                "UPDATE runs SET lifecycle_status = 'downloading', updated_at = ? WHERE run_id = ?",
+            cur = self._conn.execute(
+                "UPDATE runs SET lifecycle_status = 'downloading', updated_at = ? WHERE run_id = ? AND lifecycle_status = 'created'",
                 (_utc_now_iso(), run_id),
             )
-            self._conn.commit()
+            if cur.rowcount != 1:
+                raise InvalidTransitionError(f"concurrent transition rejected for {run_id} -> downloading")
             return self._row_to_dict(self._require_row(run_id))  # type: ignore[return-value]
 
     def mark_drilling(
@@ -206,7 +345,7 @@ class RunsLedger:
         download_ms: int | None = None,
         gateway_summary: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        with self._lock:
+        with self._lock, self._write_tx():
             row = self._require_row(run_id)
             if row["lifecycle_status"] != "downloading":
                 raise InvalidTransitionError(
@@ -215,8 +354,10 @@ class RunsLedger:
             timings = json.loads(row["stage_timings_json"])
             if download_ms is not None:
                 timings["download_ms"] = download_ms
-            gw = gateway_summary if gateway_summary is not None else json.loads(row["gateway_summary_json"])
-            self._conn.execute(
+            gw = _merge_gateway_summary(
+                json.loads(row["gateway_summary_json"]), gateway_summary, stage="download"
+            )
+            cur = self._conn.execute(
                 """
                 UPDATE runs
                 SET lifecycle_status = 'drilling',
@@ -225,7 +366,7 @@ class RunsLedger:
                     stage_timings_json = ?,
                     gateway_summary_json = ?,
                     updated_at = ?
-                WHERE run_id = ?
+                WHERE run_id = ? AND lifecycle_status = 'downloading'
                 """,
                 (
                     box_file_version_id,
@@ -236,7 +377,8 @@ class RunsLedger:
                     run_id,
                 ),
             )
-            self._conn.commit()
+            if cur.rowcount != 1:
+                raise InvalidTransitionError(f"concurrent transition rejected for {run_id} -> drilling")
             return self._row_to_dict(self._require_row(run_id))  # type: ignore[return-value]
 
     def mark_verdict_computed(
@@ -250,7 +392,7 @@ class RunsLedger:
         keyless_env_token_count: int | None = None,
         delete_protection_status: str | None = None,
     ) -> dict[str, Any]:
-        with self._lock:
+        with self._lock, self._write_tx():
             row = self._require_row(run_id)
             if row["lifecycle_status"] != "drilling":
                 raise InvalidTransitionError(
@@ -264,7 +406,7 @@ class RunsLedger:
                 if drill_reachability is not None
                 else json.loads(row["drill_reachability_json"])
             )
-            self._conn.execute(
+            cur = self._conn.execute(
                 """
                 UPDATE runs
                 SET lifecycle_status = 'verdict_computed',
@@ -280,7 +422,7 @@ class RunsLedger:
                     keyless_env_token_count = COALESCE(?, keyless_env_token_count),
                     delete_protection_status = COALESCE(?, delete_protection_status),
                     updated_at = ?
-                WHERE run_id = ?
+                WHERE run_id = ? AND lifecycle_status = 'drilling'
                 """,
                 (
                     json.dumps(timings),
@@ -298,7 +440,8 @@ class RunsLedger:
                     run_id,
                 ),
             )
-            self._conn.commit()
+            if cur.rowcount != 1:
+                raise InvalidTransitionError(f"concurrent transition rejected for {run_id} -> verdict_computed")
             return self._row_to_dict(self._require_row(run_id))  # type: ignore[return-value]
 
     def complete_readonly_run(
@@ -307,7 +450,7 @@ class RunsLedger:
         *,
         total_ms: int | None = None,
     ) -> dict[str, Any]:
-        with self._lock:
+        with self._lock, self._write_tx():
             row = self._require_row(run_id)
             if row["lifecycle_status"] != "verdict_computed":
                 raise InvalidTransitionError(
@@ -318,7 +461,7 @@ class RunsLedger:
             timings = json.loads(row["stage_timings_json"])
             if total_ms is not None:
                 timings["total_ms"] = total_ms
-            self._conn.execute(
+            cur = self._conn.execute(
                 """
                 UPDATE runs
                 SET lifecycle_status = 'completed',
@@ -326,15 +469,16 @@ class RunsLedger:
                     receipt_filename = NULL,
                     stage_timings_json = ?,
                     updated_at = ?
-                WHERE run_id = ?
+                WHERE run_id = ? AND lifecycle_status = 'verdict_computed' AND trigger_source = 'anonymous_demo'
                 """,
                 (json.dumps(timings), _utc_now_iso(), run_id),
             )
-            self._conn.commit()
+            if cur.rowcount != 1:
+                raise InvalidTransitionError(f"concurrent transition rejected for {run_id} -> completed")
             return self._row_to_dict(self._require_row(run_id))  # type: ignore[return-value]
 
     def mark_uploading(self, run_id: str) -> dict[str, Any]:
-        with self._lock:
+        with self._lock, self._write_tx():
             row = self._require_row(run_id)
             if row["lifecycle_status"] != "verdict_computed":
                 raise InvalidTransitionError(
@@ -342,17 +486,18 @@ class RunsLedger:
                 )
             if row["trigger_source"] == "anonymous_demo":
                 raise InvalidTransitionError("anonymous_demo runs are forbidden from Box upload")
-            self._conn.execute(
+            cur = self._conn.execute(
                 """
                 UPDATE runs
                 SET lifecycle_status = 'uploading',
                     upload_status = 'pending',
                     updated_at = ?
-                WHERE run_id = ?
+                WHERE run_id = ? AND lifecycle_status = 'verdict_computed' AND trigger_source != 'anonymous_demo'
                 """,
                 (_utc_now_iso(), run_id),
             )
-            self._conn.commit()
+            if cur.rowcount != 1:
+                raise InvalidTransitionError(f"concurrent transition rejected for {run_id} -> uploading")
             return self._row_to_dict(self._require_row(run_id))  # type: ignore[return-value]
 
     def complete_upload(
@@ -365,7 +510,7 @@ class RunsLedger:
         total_ms: int | None = None,
         gateway_summary: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        with self._lock:
+        with self._lock, self._write_tx():
             row = self._require_row(run_id)
             if row["lifecycle_status"] != "uploading":
                 raise InvalidTransitionError(
@@ -378,10 +523,12 @@ class RunsLedger:
                 timings["upload_ms"] = upload_ms
             if total_ms is not None:
                 timings["total_ms"] = total_ms
-            gw = gateway_summary if gateway_summary is not None else json.loads(row["gateway_summary_json"])
+            gw = _merge_gateway_summary(
+                json.loads(row["gateway_summary_json"]), gateway_summary, stage="upload"
+            )
             status_val = "reconciled_existing" if reconciled else "uploaded"
             filename = receipt_filename_for(run_id)
-            self._conn.execute(
+            cur = self._conn.execute(
                 """
                 UPDATE runs
                 SET lifecycle_status = 'completed',
@@ -392,7 +539,7 @@ class RunsLedger:
                     stage_timings_json = ?,
                     gateway_summary_json = ?,
                     updated_at = ?
-                WHERE run_id = ?
+                WHERE run_id = ? AND lifecycle_status = 'uploading' AND trigger_source != 'anonymous_demo'
                 """,
                 (
                     status_val,
@@ -404,7 +551,8 @@ class RunsLedger:
                     run_id,
                 ),
             )
-            self._conn.commit()
+            if cur.rowcount != 1:
+                raise InvalidTransitionError(f"concurrent transition rejected for {run_id} -> completed")
             return self._row_to_dict(self._require_row(run_id))  # type: ignore[return-value]
 
     def fail_upload(
@@ -416,7 +564,7 @@ class RunsLedger:
         total_ms: int | None = None,
         gateway_summary: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        with self._lock:
+        with self._lock, self._write_tx():
             row = self._require_row(run_id)
             if row["lifecycle_status"] != "uploading":
                 raise InvalidTransitionError(
@@ -427,8 +575,10 @@ class RunsLedger:
                 timings["upload_ms"] = upload_ms
             if total_ms is not None:
                 timings["total_ms"] = total_ms
-            gw = gateway_summary if gateway_summary is not None else json.loads(row["gateway_summary_json"])
-            self._conn.execute(
+            gw = _merge_gateway_summary(
+                json.loads(row["gateway_summary_json"]), gateway_summary, stage="upload"
+            )
+            cur = self._conn.execute(
                 """
                 UPDATE runs
                 SET lifecycle_status = 'completed_upload_failed',
@@ -439,7 +589,7 @@ class RunsLedger:
                     stage_timings_json = ?,
                     gateway_summary_json = ?,
                     updated_at = ?
-                WHERE run_id = ?
+                WHERE run_id = ? AND lifecycle_status = 'uploading'
                 """,
                 (
                     error_detail[:500],
@@ -449,7 +599,8 @@ class RunsLedger:
                     run_id,
                 ),
             )
-            self._conn.commit()
+            if cur.rowcount != 1:
+                raise InvalidTransitionError(f"concurrent transition rejected for {run_id} -> completed_upload_failed")
             return self._row_to_dict(self._require_row(run_id))  # type: ignore[return-value]
 
     def mark_failed(
@@ -461,17 +612,21 @@ class RunsLedger:
         drill_reachability: dict[str, Any] | None = None,
         total_ms: int | None = None,
     ) -> dict[str, Any]:
-        with self._lock:
+        with self._lock, self._write_tx():
             row = self._require_row(run_id)
             current = row["lifecycle_status"]
-            if current in TERMINAL_STATUSES:
-                raise InvalidTransitionError(f"cannot fail terminal run {run_id} ({current})")
-            if current == "uploading":
-                raise InvalidTransitionError("use fail_upload for uploading stage errors")
+            if current not in ("created", "downloading", "drilling"):
+                raise InvalidTransitionError(
+                    f"cannot mark_failed run {run_id} from {current}"
+                )
             timings = json.loads(row["stage_timings_json"])
             if total_ms is not None:
                 timings["total_ms"] = total_ms
-            gw = gateway_summary if gateway_summary is not None else json.loads(row["gateway_summary_json"])
+            gw = _merge_gateway_summary(
+                json.loads(row["gateway_summary_json"]),
+                gateway_summary,
+                stage="download" if current == "downloading" else None,
+            )
             reach = (
                 drill_reachability
                 if drill_reachability is not None
@@ -480,7 +635,7 @@ class RunsLedger:
             upload_status = row["upload_status"]
             if upload_status == "pending":
                 upload_status = "failed"
-            self._conn.execute(
+            cur = self._conn.execute(
                 """
                 UPDATE runs
                 SET lifecycle_status = 'failed',
@@ -492,7 +647,7 @@ class RunsLedger:
                     gateway_summary_json = ?,
                     drill_reachability_json = ?,
                     updated_at = ?
-                WHERE run_id = ?
+                WHERE run_id = ? AND lifecycle_status = ?
                 """,
                 (
                     upload_status,
@@ -503,13 +658,79 @@ class RunsLedger:
                     json.dumps(reach),
                     _utc_now_iso(),
                     run_id,
+                    current,
                 ),
             )
-            self._conn.commit()
+            if cur.rowcount != 1:
+                raise InvalidTransitionError(f"concurrent transition rejected for {run_id} -> failed")
             return self._row_to_dict(self._require_row(run_id))  # type: ignore[return-value]
 
+    def _run_lock_path(self, run_id: str) -> Path:
+        if not RUN_ID_RE.fullmatch(run_id):
+            raise ValueError(f"invalid run_id: {run_id!r}")
+        return self._locks_dir / f"{run_id}.lock"
+
+    def acquire_run_lock(self, run_id: str) -> tuple[int, Path]:
+        """Acquire a kernel-enforced exclusive flock for an active run (released atomically on crash)."""
+        if self._read_only:
+            raise sqlite3.OperationalError("cannot acquire run lock on read-only ledger")
+        self._locks_dir.mkdir(parents=True, exist_ok=True)
+        lock_path = self._run_lock_path(run_id)
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except Exception:
+            os.close(fd)
+            raise
+        return fd, lock_path
+
+    def release_run_lock(self, handle: tuple[int, Path] | None) -> None:
+        if handle is None:
+            return
+        fd, lock_path = handle
+        try:
+            try:
+                lock_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        finally:
+            os.close(fd)
+
+    @contextlib.contextmanager
+    def hold_run_lock(self, run_id: str) -> Iterator[None]:
+        handle = self.acquire_run_lock(run_id)
+        try:
+            yield
+        finally:
+            self.release_run_lock(handle)
+
+    def _is_run_lock_held(self, run_id: str) -> bool:
+        lock_path = self._run_lock_path(run_id)
+        if not lock_path.exists():
+            return False
+        try:
+            fd = os.open(str(lock_path), os.O_RDWR)
+        except FileNotFoundError:
+            return False
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        else:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            return False
+        finally:
+            os.close(fd)
+
     def reconcile_orphans_on_startup(self) -> list[str]:
-        with self._lock:
+        with self._lock, self._write_tx():
             rows = self._conn.execute(
                 """
                 SELECT run_id, lifecycle_status FROM runs
@@ -521,22 +742,85 @@ class RunsLedger:
             now = _utc_now_iso()
             for row in rows:
                 rid = row["run_id"]
+                if self._is_run_lock_held(rid):
+                    continue
                 stage = row["lifecycle_status"]
                 error_stage = stage if stage in ("created", "downloading", "drilling", "uploading") else "drilling"
-                self._conn.execute(
+                cur = self._conn.execute(
                     """
                     UPDATE runs
                     SET lifecycle_status = 'interrupted',
                         error_stage = ?,
                         error_detail = 'process_restarted_during_active_run',
                         updated_at = ?
-                    WHERE run_id = ?
+                    WHERE run_id = ? AND lifecycle_status = ?
                     """,
-                    (error_stage, now, rid),
+                    (error_stage, now, rid, stage),
                 )
-                interrupted.append(rid)
-            self._conn.commit()
+                if cur.rowcount == 1:
+                    interrupted.append(rid)
+                    try:
+                        self._run_lock_path(rid).unlink(missing_ok=True)
+                    except OSError:
+                        pass
             return interrupted
+
+    def record_delete_check(
+        self,
+        *,
+        fixture_id: str,
+        box_file_id: str,
+        status: str,
+        http_status: int | None,
+        request_id: str | None,
+        attribution: str | None,
+    ) -> dict[str, Any]:
+        now = _utc_now_iso()
+        with self._lock, self._write_tx():
+            self._conn.execute(
+                """
+                INSERT INTO delete_checks (
+                    fixture_id, box_file_id, status, http_status, request_id, attribution, checked_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (fixture_id, box_file_id, status, http_status, request_id, attribution, now),
+            )
+        return {
+            "fixture_id": fixture_id,
+            "box_file_id": box_file_id,
+            "status": status,
+            "http_status": http_status,
+            "request_id": request_id,
+            "attribution": attribution,
+            "checked_at": now,
+        }
+
+    def get_latest_delete_check(
+        self, *, fixture_id: str | None = None, box_file_id: str | None = None
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            try:
+                if fixture_id is not None and box_file_id is not None:
+                    row = self._conn.execute(
+                        """
+                        SELECT fixture_id, box_file_id, status, http_status, request_id, attribution, checked_at
+                        FROM delete_checks
+                        WHERE fixture_id = ? AND box_file_id = ?
+                        ORDER BY seq DESC LIMIT 1
+                        """,
+                        (fixture_id, box_file_id),
+                    ).fetchone()
+                else:
+                    row = self._conn.execute(
+                        """
+                        SELECT fixture_id, box_file_id, status, http_status, request_id, attribution, checked_at
+                        FROM delete_checks
+                        ORDER BY seq DESC LIMIT 1
+                        """
+                    ).fetchone()
+            except sqlite3.OperationalError:
+                return None
+            return dict(row) if row is not None else None
 
     def get_run(self, run_id: str) -> dict[str, Any] | None:
         with self._lock:
@@ -561,22 +845,67 @@ class RunsLedger:
             ).fetchone()
             return self._row_to_dict(row)
 
+    def _query_schedule_summary(self, *, next_run_at: str | None = None) -> dict[str, str | None]:
+        last_attempt = self._conn.execute(
+            "SELECT captured_at FROM runs WHERE trigger_source = 'cron' ORDER BY seq DESC LIMIT 1"
+        ).fetchone()
+        last_success = self._conn.execute(
+            """
+            SELECT captured_at FROM runs
+            WHERE trigger_source = 'cron' AND lifecycle_status = 'completed'
+            ORDER BY seq DESC LIMIT 1
+            """
+        ).fetchone()
+        last_attempt_val = last_attempt["captured_at"] if last_attempt else None
+        last_success_val = last_success["captured_at"] if last_success else None
+        effective_next = _advance_weekly_next_run(
+            next_run_at,
+            last_attempt_at=last_attempt_val,
+        )
+        return {
+            "next_run_at": effective_next,
+            "last_attempt_at": last_attempt_val,
+            "last_success_at": last_success_val,
+        }
+
     def get_schedule_summary(self, *, next_run_at: str | None = None) -> dict[str, str | None]:
-        with self._lock:
-            last_attempt = self._conn.execute(
-                "SELECT captured_at FROM runs WHERE trigger_source = 'cron' ORDER BY seq DESC LIMIT 1"
-            ).fetchone()
-            last_success = self._conn.execute(
+        with self._lock, self._read_tx():
+            return self._query_schedule_summary(next_run_at=next_run_at)
+
+    def get_status_snapshot(self, *, next_run_at: str | None = None) -> dict[str, Any]:
+        """Read latest_run, latest_uploaded_box_run, schedule, and pending reconciliations from one SQLite snapshot."""
+        with self._lock, self._read_tx():
+            latest = self._row_to_dict(
+                self._conn.execute("SELECT * FROM runs ORDER BY seq DESC LIMIT 1").fetchone()
+            )
+            latest_uploaded = self._row_to_dict(
+                self._conn.execute(
+                    """
+                    SELECT * FROM runs
+                    WHERE upload_status IN ('uploaded', 'reconciled_existing')
+                      AND receipt_filename IS NOT NULL
+                    ORDER BY seq DESC
+                    LIMIT 1
+                    """
+                ).fetchone()
+            )
+            schedule = self._query_schedule_summary(next_run_at=next_run_at)
+            pending_rows = self._conn.execute(
                 """
-                SELECT captured_at FROM runs
-                WHERE trigger_source = 'cron' AND lifecycle_status = 'completed'
-                ORDER BY seq DESC LIMIT 1
+                SELECT * FROM runs
+                WHERE lifecycle_status = 'interrupted'
+                  AND error_stage = 'uploading'
+                  AND upload_status = 'pending'
+                ORDER BY seq ASC
                 """
-            ).fetchone()
+            ).fetchall()
             return {
-                "next_run_at": next_run_at,
-                "last_attempt_at": last_attempt["captured_at"] if last_attempt else None,
-                "last_success_at": last_success["captured_at"] if last_success else None,
+                "latest_run": latest,
+                "latest_uploaded_box_run": latest_uploaded,
+                "schedule": schedule,
+                "pending_upload_reconciliations": [
+                    self._row_to_dict(r) for r in pending_rows if r is not None
+                ],
             }
 
     def list_pending_upload_reconciliations(self) -> list[dict[str, Any]]:

@@ -23,9 +23,12 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     cfg = load_keeper_config(args.config)
-    app = KeeperApp(cfg)
+    app = KeeperApp(cfg, reconcile_on_startup=False)
     try:
         targets = [args.fixture] if args.fixture else list(app.fixtures.keys())
+        if not targets:
+            print("Error: no fixtures configured or selected to run.", file=sys.stderr)
+            return 2
         results = [app.run_drill_sync(fid, args.trigger) for fid in targets]
     finally:
         app.close()

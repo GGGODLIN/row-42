@@ -46,39 +46,76 @@ class DrillClient:
             return http.client.HTTPSConnection(self._host, self._port, timeout=timeout)
         return http.client.HTTPConnection(self._host, self._port, timeout=timeout)
 
-    def execute_drill(self, run_id: str, payload: bytes) -> DrillCallResult:
+    def _remaining_timeout(
+        self,
+        cap: float,
+        deadline: float | None,
+        stage: str,
+        reachability: dict[str, Any],
+    ) -> float:
+        if deadline is None:
+            return cap
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.05:
+            raise DrillCallError(stage, "run_deadline_exceeded", reachability)
+        return min(cap, remaining)
+
+    def execute_drill(
+        self,
+        run_id: str,
+        payload: bytes,
+        *,
+        deadline: float | None = None,
+    ) -> DrillCallResult:
         reachability: dict[str, Any] = {
             "dns_ok": False,
             "tcp_ok": False,
             "health_ok": False,
             "connect_ms": None,
+            "dns_ms": None,
+            "health_ms": None,
+            "health_http_status": None,
+            "drill_ms": None,
+            "drill_http_status": None,
         }
         started = time.monotonic()
 
         # 1. DNS probe
+        self._remaining_timeout(self._timeout_seconds, deadline, "dns", reachability)
+        dns_started = time.monotonic()
         try:
             socket.getaddrinfo(self._host, self._port, type=socket.SOCK_STREAM)
             reachability["dns_ok"] = True
+            reachability["dns_ms"] = max(0, int((time.monotonic() - dns_started) * 1000))
         except OSError as exc:
+            reachability["dns_ms"] = max(0, int((time.monotonic() - dns_started) * 1000))
             raise DrillCallError("dns", f"{type(exc).__name__}: {exc}", reachability) from exc
 
         # 2. TCP connect probe
+        tcp_timeout = self._remaining_timeout(
+            min(10.0, self._timeout_seconds), deadline, "tcp", reachability
+        )
         tcp_started = time.monotonic()
         try:
-            with socket.create_connection(
-                (self._host, self._port), timeout=min(10.0, self._timeout_seconds)
-            ):
+            with socket.create_connection((self._host, self._port), timeout=tcp_timeout):
                 reachability["tcp_ok"] = True
                 reachability["connect_ms"] = max(0, int((time.monotonic() - tcp_started) * 1000))
         except OSError as exc:
+            reachability["connect_ms"] = max(0, int((time.monotonic() - tcp_started) * 1000))
             raise DrillCallError("tcp", f"{type(exc).__name__}: {exc}", reachability) from exc
 
-        # 3. Read-only /health probe (allow up to 20s so a suspended drill Sprite finishes cold wake)
-        conn = self._open_conn(timeout=min(20.0, self._timeout_seconds))
+        # 3. Read-only /health probe (allow up to 20s within remaining run budget for cold wake)
+        health_timeout = self._remaining_timeout(
+            min(20.0, self._timeout_seconds), deadline, "health", reachability
+        )
+        health_started = time.monotonic()
+        conn = self._open_conn(timeout=health_timeout)
         try:
             conn.request("GET", f"{self._base_path}/health", headers={"X-Row42-Run-Id": run_id})
             resp = conn.getresponse()
+            reachability["health_http_status"] = int(resp.status)
             raw_health = resp.read(16384)
+            reachability["health_ms"] = max(0, int((time.monotonic() - health_started) * 1000))
             if resp.status != 200:
                 raise DrillCallError("health", f"http_{resp.status}", reachability)
             health_doc = json.loads(raw_health.decode("utf-8"))
@@ -88,12 +125,17 @@ class DrillClient:
         except DrillCallError:
             raise
         except (OSError, http.client.HTTPException, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            reachability["health_ms"] = max(0, int((time.monotonic() - health_started) * 1000))
             raise DrillCallError("health", f"{type(exc).__name__}: {exc}", reachability) from exc
         finally:
             conn.close()
 
-        # 4. POST /drill with shared run_id
-        conn = self._open_conn(timeout=self._timeout_seconds)
+        # 4. POST /drill with shared run_id bounded by remaining run budget
+        drill_timeout = self._remaining_timeout(
+            self._timeout_seconds, deadline, "drill_http", reachability
+        )
+        drill_started = time.monotonic()
+        conn = self._open_conn(timeout=drill_timeout)
         try:
             conn.request(
                 "POST",
@@ -105,9 +147,12 @@ class DrillClient:
                 },
             )
             resp = conn.getresponse()
-            raw_body = resp.read(65537)
             status = int(resp.status)
+            reachability["drill_http_status"] = status
+            raw_body = resp.read(65537)
+            reachability["drill_ms"] = max(0, int((time.monotonic() - drill_started) * 1000))
         except (OSError, http.client.HTTPException) as exc:
+            reachability["drill_ms"] = max(0, int((time.monotonic() - drill_started) * 1000))
             raise DrillCallError("drill_http", f"{type(exc).__name__}: {exc}", reachability) from exc
         finally:
             conn.close()
