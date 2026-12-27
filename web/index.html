@@ -1,0 +1,294 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Row 42 — Ghost of Backups Past | Fly.io Sprites 2 + Box Connector</title>
+  <meta name="description" content="Authority-separated SQLite WAL backup-restore verification agent running on Fly.io Sprites 2 with a keyless Box Connector and host-enforced deny-all egress.">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23D97706'/%3E%3Ctext x='16' y='21' text-anchor='middle' font-family='monospace' font-size='12' font-weight='800' fill='%2314191F'%3ER42%3C/text%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <header class="masthead">
+    <div class="container masthead-inner">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">R42</span>
+        <div class="brand-copy">
+          <h1 class="brand-title">Row 42 <span class="brand-sep">/</span> <span class="brand-sub">Ghost of Backups Past</span></h1>
+          <p class="brand-tagline">Keyless Box restore drills on two authority-separated Fly.io Sprites</p>
+        </div>
+      </div>
+      <div class="masthead-meta">
+        <span class="mode-badge" data-testid="execution-mode-badge" data-mode="SEEDED_REPLAY">SEEDED_REPLAY</span>
+        <a class="ghost-link" href="/status.json" target="_blank" rel="noopener noreferrer">/status.json</a>
+      </div>
+    </div>
+  </header>
+
+  <main class="container main-stack">
+    <div class="error-banner" data-testid="error-banner" role="alert" hidden></div>
+
+    <section class="hero-grid" aria-label="Restore verdict and live drill workbench">
+      <article class="panel verdict-panel" data-verdict="STALE_DATA_LOSS">
+        <div class="panel-header">
+          <div>
+            <p class="eyebrow">Latest Restore Verdict</p>
+            <div class="verdict-headline-row">
+              <span class="verdict-pill" data-testid="verdict-status" data-verdict="STALE_DATA_LOSS">STALE_DATA_LOSS</span>
+              <span class="upload-badge" data-testid="upload-status-badge" data-upload="seeded">OFFLINE REPLAY PREVIEW</span>
+            </div>
+          </div>
+          <div class="run-meta">
+            <div class="meta-line">
+              <span class="meta-label">Run ID</span>
+              <code class="mono" data-testid="latest-run-id">seeded-preview</code>
+            </div>
+            <div class="meta-line">
+              <span class="meta-label">Fixture</span>
+              <code class="mono" data-testid="latest-fixture-id">ghost_wal_cp</code>
+            </div>
+            <div class="meta-line">
+              <span class="meta-label">Captured</span>
+              <time class="mono" data-testid="latest-captured-at">No live run yet</time>
+            </div>
+          </div>
+        </div>
+
+        <p class="verdict-narrative" data-testid="verdict-narrative">
+          Copying an active SQLite WAL database passes file upload and PRAGMA integrity_check while silently dropping committed rows still in the WAL.
+        </p>
+
+        <div class="triplet-grid" aria-label="Forensic comparison checks">
+          <div class="triplet-card" data-testid="box-upload-card" data-state="pass">
+            <div class="triplet-top">
+              <span class="triplet-label">1. Box Upload</span>
+              <span class="check-icon" data-testid="box-upload-mark" aria-hidden="true">✓</span>
+            </div>
+            <p class="triplet-value" data-testid="box-upload-value">Present on Box</p>
+            <p class="triplet-detail" data-testid="box-upload-detail">8,192 B · synthetic backup fixture</p>
+          </div>
+
+          <div class="triplet-card" data-testid="integrity-card" data-state="pass">
+            <div class="triplet-top">
+              <span class="triplet-label">2. PRAGMA integrity_check</span>
+              <span class="check-icon" data-testid="integrity-mark" aria-hidden="true">✓</span>
+            </div>
+            <p class="triplet-value" data-testid="integrity-value">ok</p>
+            <p class="triplet-detail" data-testid="integrity-detail">SQLite header &amp; B-tree valid</p>
+          </div>
+
+          <div class="triplet-card" data-testid="row-freshness-card" data-state="warn">
+            <div class="triplet-top">
+              <span class="triplet-label">3. Row 42 Freshness</span>
+              <span class="check-icon" data-testid="freshness-mark" aria-hidden="true">✗</span>
+            </div>
+            <p class="triplet-value" data-testid="freshness-value">41 / 42 rows</p>
+            <p class="triplet-detail" data-testid="freshness-detail">89 days behind · 2026-09-28 vs 2026-12-26</p>
+          </div>
+        </div>
+
+        <div class="verdict-footer">
+          <div class="timings-row" data-testid="stage-timings">
+            <span class="timing-chip">Download: <strong class="mono" data-testid="timing-download">—</strong></span>
+            <span class="timing-chip">Drill: <strong class="mono" data-testid="timing-drill">—</strong></span>
+            <span class="timing-chip">Total: <strong class="mono" data-testid="timing-total">—</strong></span>
+          </div>
+          <div class="receipt-action-slot" data-testid="latest-receipt-slot"></div>
+        </div>
+
+        <aside class="verified-receipt-card" data-testid="last-verified-box-receipt-card" hidden>
+          <div class="verified-receipt-copy">
+            <p class="eyebrow">Last Verified Uploaded Box Receipt</p>
+            <p class="verified-receipt-summary">
+              <code class="mono" data-testid="verified-run-id">—</code>
+              <span class="dot-sep">·</span>
+              <span data-testid="verified-run-meta">—</span>
+            </p>
+          </div>
+          <div class="verified-receipt-link-slot" data-testid="verified-receipt-link-slot"></div>
+        </aside>
+      </article>
+
+      <section class="panel control-panel" aria-label="Interactive live restore workbench">
+        <div class="control-header">
+          <p class="eyebrow">Interactive Live Drill</p>
+          <h2 class="section-title">Test a Synthetic Box Backup</h2>
+          <p class="control-hint">Public clicks run real keyless Box reads and isolated no-net restores with <strong>0 Box writes</strong>.</p>
+        </div>
+
+        <div class="fixture-list" data-testid="fixture-list" role="radiogroup" aria-label="Synthetic SQLite backup fixtures">
+          <button type="button" class="fixture-pill is-selected" data-testid="fixture-pill-ghost_wal_cp" data-fixture-id="ghost_wal_cp" aria-pressed="true">
+            <span class="fixture-pill-head">
+              <span class="fixture-name">Ghost WAL Copy (cp app.db)</span>
+              <span class="fixture-tag tag-warn">WAL Loss</span>
+            </span>
+            <span class="fixture-desc">8,192 B · integrity=ok · 41 rows (2026-09-28)</span>
+          </button>
+          <button type="button" class="fixture-pill" data-testid="fixture-pill-healthy_backup" data-fixture-id="healthy_backup" aria-pressed="false">
+            <span class="fixture-pill-head">
+              <span class="fixture-name">Healthy Backup (.backup)</span>
+              <span class="fixture-tag tag-pass">Intact</span>
+            </span>
+            <span class="fixture-desc">8,192 B · integrity=ok · 42 rows (2026-12-26)</span>
+          </button>
+          <button type="button" class="fixture-pill" data-testid="fixture-pill-corrupt_truncated" data-fixture-id="corrupt_truncated" aria-pressed="false">
+            <span class="fixture-pill-head">
+              <span class="fixture-name">Truncated Backup (Corrupt)</span>
+              <span class="fixture-tag tag-fail">Corrupt</span>
+            </span>
+            <span class="fixture-desc">4,096 B · truncated mid-transfer · fails PRAGMA</span>
+          </button>
+        </div>
+
+        <button type="button" class="primary-cta" data-testid="run-drill-btn" data-loading="false">
+          <span class="cta-spinner" aria-hidden="true"></span>
+          <span class="cta-label" data-testid="run-drill-label">Run Live Restore Drill</span>
+        </button>
+
+        <ol class="stepper" data-testid="drill-stepper" aria-label="Live drill execution steps">
+          <li class="step-item" data-step="1" data-state="idle">
+            <span class="step-num">1</span>
+            <span class="step-text">Box Connector Download</span>
+          </li>
+          <li class="step-item" data-step="2" data-state="idle">
+            <span class="step-num">2</span>
+            <span class="step-text">Wake No-Net Drill</span>
+          </li>
+          <li class="step-item" data-step="3" data-state="idle">
+            <span class="step-num">3</span>
+            <span class="step-text">SQLite Restore &amp; Row 42 Check</span>
+          </li>
+          <li class="step-item" data-step="4" data-state="idle">
+            <span class="step-num">4</span>
+            <span class="step-text">Egress Block Probe</span>
+          </li>
+          <li class="step-item" data-step="5" data-state="idle">
+            <span class="step-num">5</span>
+            <span class="step-text">Verdict</span>
+          </li>
+        </ol>
+      </section>
+    </section>
+
+    <section class="security-section" aria-label="Two-Sprite Authority Separation and Security Proofs">
+      <div class="section-heading-row">
+        <div>
+          <p class="eyebrow">Authority-Separated Sprites 2 Architecture</p>
+          <h2 class="section-title">Security Boundary Proofs</h2>
+        </div>
+        <p class="section-note">Box Connector stays on <code>keeper</code>; untrusted SQLite restores run inside deny-all <code>drill</code>.</p>
+      </div>
+
+      <div class="schematic-card" aria-label="Two-Sprite trust boundary diagram">
+        <div class="schematic-flow">
+          <div class="schematic-node node-box">
+            <span class="node-eyebrow mono">BOX (SYNTHETIC DEMO)</span>
+            <strong class="node-title">row42-backups/</strong>
+            <span class="node-meta mono">row42-receipts/ (View-Only)</span>
+          </div>
+          <div class="schematic-edge" aria-hidden="true">
+            <span class="edge-top mono">Keyless Gateway</span>
+            <span class="edge-line">⇄</span>
+            <span class="edge-bottom edge-ok mono">DELETE refused</span>
+          </div>
+          <div class="schematic-node node-keeper">
+            <span class="node-eyebrow mono">SPRITE 1 · row42-keeper</span>
+            <strong class="node-title">Public UI + SQLite Ledger</strong>
+            <span class="node-meta mono">0 raw Box tokens · cron awake</span>
+          </div>
+          <div class="schematic-edge" aria-hidden="true">
+            <span class="edge-top edge-amber mono">Internal Grant</span>
+            <span class="edge-line edge-amber">→</span>
+            <span class="edge-bottom mono">drill-api :8081</span>
+          </div>
+          <div class="schematic-node node-drill">
+            <span class="node-eyebrow mono">SPRITE 2 · row42-drill</span>
+            <strong class="node-title">Isolated SQLite Restore</strong>
+            <span class="node-meta node-danger mono">0 Connectors · Egress DENY *</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="proof-grid">
+        <article class="panel proof-card">
+          <div class="proof-head">
+            <p class="eyebrow">Box Gateway Policy</p>
+            <span class="proof-status" data-testid="delete-check-status" data-state="idle">NOT CHECKED</span>
+          </div>
+          <h3 class="proof-title">Delete Protection Proof</h3>
+          <p class="proof-body" data-testid="delete-check-detail">
+            Sends DELETE to the selected synthetic Box fixture through the Sprites Box Connector. Renders PROTECTED only on verifiable gateway refusal.
+          </p>
+          <div class="proof-actions">
+            <button type="button" class="secondary-btn" data-testid="delete-check-btn">Verify Delete Protection (Synthetic Fixture)</button>
+            <button type="button" class="retry-btn" data-testid="delete-retry-btn" hidden>Retry Delete Check</button>
+          </div>
+        </article>
+
+        <article class="panel proof-card">
+          <div class="proof-head">
+            <p class="eyebrow">Host-Enforced Egress</p>
+            <span class="proof-status" data-testid="egress-proof-status" data-state="idle">PENDING LIVE DRILL</span>
+          </div>
+          <h3 class="proof-title">No-Net Drill Isolation</h3>
+          <dl class="proof-kv">
+            <div class="kv-row">
+              <dt>Outbound DNS/HTTP</dt>
+              <dd class="mono" data-testid="egress-probe-value">—</dd>
+            </div>
+            <div class="kv-row">
+              <dt>Self-Policy Delete</dt>
+              <dd class="mono" data-testid="policy-immutable-value">—</dd>
+            </div>
+          </dl>
+        </article>
+
+        <article class="panel proof-card">
+          <div class="proof-head">
+            <p class="eyebrow">Keyless Connector Audit</p>
+            <span class="proof-status" data-testid="keyless-audit-status" data-state="pass">0 RAW TOKENS</span>
+          </div>
+          <h3 class="proof-title">Zero Credentials in Sandbox</h3>
+          <dl class="proof-kv">
+            <div class="kv-row">
+              <dt>Box Env Tokens</dt>
+              <dd class="mono" data-testid="keyless-token-count">0 raw tokens</dd>
+            </div>
+            <div class="kv-row">
+              <dt>Gateway Discovery</dt>
+              <dd class="mono">sprite.internal/v1/gateway/list</dd>
+            </div>
+          </dl>
+        </article>
+      </div>
+    </section>
+  </main>
+
+  <footer class="observability-bar" aria-label="Schedule and observability summary">
+    <div class="container obs-inner">
+      <div class="obs-item">
+        <span class="obs-label">Next Scheduled Run</span>
+        <span class="obs-value mono" data-testid="schedule-next-run">—</span>
+      </div>
+      <div class="obs-item">
+        <span class="obs-label">Last Attempt</span>
+        <span class="obs-value mono" data-testid="schedule-last-attempt">—</span>
+      </div>
+      <div class="obs-item">
+        <span class="obs-label">Last Success</span>
+        <span class="obs-value mono" data-testid="schedule-last-success">—</span>
+      </div>
+      <div class="obs-item">
+        <span class="obs-label">Drill Reachability</span>
+        <span class="obs-value mono" data-testid="drill-reachability-summary">—</span>
+      </div>
+      <div class="obs-item obs-link-item">
+        <span class="obs-label">Scrubbed Telemetry</span>
+        <a class="obs-link mono" href="/status.json" target="_blank" rel="noopener noreferrer">GET /status.json</a>
+      </div>
+    </div>
+  </footer>
+
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>
