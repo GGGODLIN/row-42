@@ -70,13 +70,15 @@ class _ProgrammableBoxGateway:
                 if parsed.path == "/v1/gateway/list":
                     body = json.dumps(
                         {
-                            "connectors": [
+                            "connections": [
                                 {
                                     "provider": "box",
-                                    "connected": True,
+                                    "connection_type": "oauth",
                                     "gateway_base_url": f"{parent.base}/v1/gateway/box/conn_box_synth999",
                                 }
-                            ]
+                            ],
+                            "restricted": [],
+                            "available": [],
                         }
                     ).encode("utf-8")
                     self._send(200, body)
@@ -125,8 +127,8 @@ class _ProgrammableBoxGateway:
                 if mode == "gateway_403":
                     self._send(
                         403,
-                        b'{"error":"forbidden - endpoint not allowed by gateway policy"}',
-                        extra_headers={"X-Sprite-Gateway": "denied", "X-Request-Id": "req_del_403"},
+                        b'{"error":"endpoint is not supported by the Box connector"}',
+                        extra_headers={"X-Sprites-Request-Id": "req_del_403", "X-Request-Id": "req_del_403"},
                     )
                 elif mode == "gateway_405":
                     self._send(
@@ -153,6 +155,14 @@ class _ProgrammableBoxGateway:
                         self._send(429, b'{"error":"rate_limit"}', extra_headers={"Retry-After": "0.01", "X-Request-Id": "req_429"})
                         return
                     mode = parent.upload_mode
+
+                if parsed.path != "/v1/gateway/box/conn_box_synth999/upload/files/content":
+                    self._send(
+                        403,
+                        b'{"error":"endpoint is not supported by the Box connector"}',
+                        extra_headers={"X-Sprites-Request-Id": "req_up_403"},
+                    )
+                    return
 
                 if mode == "fail_500":
                     self._send(500, b'{"error":"box_upload_down"}', extra_headers={"X-Request-Id": "req_up_500"})

@@ -24,6 +24,7 @@ BOX_SECRET_KEY_RE = re.compile(
 )
 
 GATEWAY_DENIAL_MARKERS = (
+    "endpoint is not supported by the box connector",
     "endpoint not allowed",
     "denies all sprites",
     "gateway policy",
@@ -86,7 +87,7 @@ def _headers_lower(headers: Mapping[str, str] | None) -> dict[str, str]:
 
 
 def _extract_request_id(headers: dict[str, str]) -> str | None:
-    for key in ("x-request-id", "box-request-id", "fly-request-id"):
+    for key in ("x-sprites-request-id", "x-request-id", "box-request-id", "fly-request-id"):
         val = headers.get(key)
         if val:
             return val.strip()[:128]
@@ -158,7 +159,7 @@ class BoxGatewayClient:
         *,
         timeout_seconds: float = 10.0,
         sleep_fn: Callable[[float], None] = time.sleep,
-        upload_path_template: str = "/upload/2.0/files/content",
+        upload_path_template: str = "/upload/files/content",
     ) -> None:
         self._gateway_list_url = gateway_list_url
         self._timeout_seconds = timeout_seconds
