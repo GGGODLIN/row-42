@@ -3,6 +3,7 @@
 **An authority-separated SQLite backup-restore verification agent on Fly.io Sprites 2 + Box Connector.**
 
 - **Live Public Demo (no login required):** [https://row42-keeper-canis.sprites.app/](https://row42-keeper-canis.sprites.app/)
+- **47-Second Real-Screen Walkthrough Video:** [https://youtu.be/vMcdm_soPR0](https://youtu.be/vMcdm_soPR0)
 - **Scrubbed Live Status JSON:** [https://row42-keeper-canis.sprites.app/status.json](https://row42-keeper-canis.sprites.app/status.json)
 - **Public View-Only Box Receipts Folder:** [https://app.box.com/s/5j4oi9y8y5zerjdr1qpdaoissijqqv4d](https://app.box.com/s/5j4oi9y8y5zerjdr1qpdaoissijqqv4d)
 - **Permanent Timestamped Live-Run Archive (2026-12-27 UTC):** [docs/live-receipts-2026-12-27.json](/docs/live-receipts-2026-12-27.json)

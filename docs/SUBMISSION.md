@@ -41,7 +41,7 @@ When SQLite runs in WAL mode with an active reader or uncheckpointed write-ahead
 - **Link to your demo (public Sprite URL):**  
   `https://row42-keeper-canis.sprites.app/`
 - **Is there anything else you'd like the judges to know?**  
-  `Targeting Grand Prize + Box Partner Prize. Built from scratch during Hack-mas with zero third-party runtime dependencies (Python 3 stdlib + vanilla HTML/CSS/JS, 30 automated tests including Conditional PBT P1-P5 and real Chromium Playwright UI acceptance). Public View-Only Box receipts folder (no login required): https://app.box.com/s/5j4oi9y8y5zerjdr1qpdaoissijqqv4d . Note on Fly.io Free Plan billing: the cardless $1.00 welcome credit on the demo org expires Jan 3, 2027 — if the live Sprite URL is gated during Jan 4-7 judging, permanent timestamped 2026-12-27 UTC live-run receipts live in docs/live-receipts-2026-12-27.json + the Box View-Only folder, and the entire WAL failure & isolated restore reproduces locally in <2s with "python3 scripts/repro_local.py".`
+  `Targeting Grand Prize + Box Partner Prize. 47-second real-screen walkthrough video: https://youtu.be/vMcdm_soPR0 . Built from scratch during Hack-mas with zero third-party runtime dependencies (Python 3 stdlib + vanilla HTML/CSS/JS, 30 automated tests including Conditional PBT P1-P5 and real Chromium Playwright UI acceptance). Public View-Only Box receipts folder (no login required): https://app.box.com/s/5j4oi9y8y5zerjdr1qpdaoissijqqv4d . Note on Fly.io Free Plan billing: the cardless $1.00 welcome credit on the demo org expires Jan 3, 2027 — if the live Sprite URL is gated during Jan 4-7 judging, permanent timestamped 2026-12-27 UTC live-run receipts live in docs/live-receipts-2026-12-27.json + the Box View-Only folder, and the entire WAL failure & isolated restore reproduces locally in <2s with "python3 scripts/repro_local.py".`
 
 ---
 
@@ -56,5 +56,6 @@ When SQLite runs in WAL mode with an active reader or uncheckpointed write-ahead
 > - `row42-drill`: `0` Connectors, host-enforced `DENY *` egress (`403 network_policy_read_only`), isolated SQLite restore
 >
 > Live public demo (no login): https://row42-keeper-canis.sprites.app/
+> 47s walkthrough video: https://youtu.be/vMcdm_soPR0
 > Code (zero runtime deps, 30 tests): https://github.com/GGGODLIN/row-42
 > Box View-Only receipts: https://app.box.com/s/5j4oi9y8y5zerjdr1qpdaoissijqqv4d
