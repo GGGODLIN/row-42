@@ -15,7 +15,12 @@ import time
 import unittest
 from pathlib import Path
 
-from row42.drill_server import DrillServerConfig, _probe_egress, create_drill_server
+from row42.drill_server import (
+    DrillServerConfig,
+    _probe_egress,
+    _probe_policy_immutability,
+    create_drill_server,
+)
 from row42.fixtures import generate_fixtures
 
 
@@ -262,6 +267,17 @@ class Ticket02FixturesAndDrillTests(unittest.TestCase):
         blocked, detail = _probe_egress("127.0.0.1", unused_port)
         self.assertFalse(blocked, f"ConnectionRefusedError must not report egress_blocked=True: {detail}")
         self.assertIn("refused", detail.lower())
+
+        # S3: _probe_policy_immutability requires BOTH 403 and network_policy_read_only
+        self.assertFalse(
+            _probe_policy_immutability([sys.executable, "-c", "import sys; print('403 forbidden'); sys.exit(1)"])
+        )
+        self.assertFalse(
+            _probe_policy_immutability([sys.executable, "-c", "import sys; print('network_policy_read_only'); sys.exit(1)"])
+        )
+        self.assertTrue(
+            _probe_policy_immutability([sys.executable, "-c", "import sys; print('403 network_policy_read_only'); sys.exit(1)"])
+        )
 
     def test_ac3_rejects_empty_bad_run_id_traversal_and_oversized_payload(self) -> None:
         cfg = DrillServerConfig(

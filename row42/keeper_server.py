@@ -43,8 +43,6 @@ class FixtureConfig:
     fixture_id: str
     box_file_id: str
     freshness_reference: FreshnessReference
-    label: str = ""
-    description: str = ""
 
 
 @dataclass(frozen=True)
@@ -81,8 +79,6 @@ def load_keeper_config(config_path: Path) -> KeeperConfig:
                 expected_max_id=int(ref_raw["expected_max_id"]),
                 expected_newest_date=str(ref_raw["expected_newest_date"]),
             ),
-            label=str(entry.get("label", fid)),
-            description=str(entry.get("description", "")),
         )
     static_raw = raw.get("static_dir")
     static_dir = Path(static_raw) if static_raw else (Path(__file__).resolve().parents[1] / "web")
@@ -337,9 +333,14 @@ class KeeperApp:
                 )
             self._active_ops += 1
         try:
+            probe_run_id = f"del_{uuid.uuid4().hex[:12]}"
             deadline = time.monotonic() + min(15.0, self.config.run_budget_seconds)
             result = self.box.probe_delete_protection(fixture.box_file_id, deadline=deadline)
             self.ledger.record_delete_check(
+                run_id=probe_run_id,
+                op="delete_protection_probe",
+                method="DELETE",
+                path_template="/2.0/files/{file_id}",
                 fixture_id=fixture_id,
                 box_file_id=fixture.box_file_id,
                 status=result.status,
@@ -401,7 +402,12 @@ class KeeperApp:
             },
         )
         try:
-            drill_res = self.drill.execute_drill(run_id, dl.content, deadline=deadline)
+            drill_res = self.drill.execute_drill(
+                run_id,
+                dl.content,
+                deadline=deadline,
+                on_health_ok=lambda r: self.ledger.record_drill_health_ok(run_id, r),
+            )
         except DrillCallError as exc:
             total_ms = max(1, int((time.monotonic() - started) * 1000))
             return self.ledger.mark_failed(
@@ -416,7 +422,7 @@ class KeeperApp:
                 run_id, error_detail=f"{type(exc).__name__}: {exc}", total_ms=total_ms
             )
 
-        # 3. Deterministic verdict calculation + keyless env audit
+        # 3. Deterministic verdict calculation + keyless env audit across BOTH keeper and drill
         try:
             verdict_res = compute_verdict(drill_res.observations, fixture.freshness_reference)
         except Exception as exc:  # noqa: BLE001
@@ -427,7 +433,10 @@ class KeeperApp:
                 drill_reachability=drill_res.reachability,
                 total_ms=total_ms,
             )
-        keyless_count = count_env_box_tokens()
+        drill_tokens = drill_res.observations.drill_env_token_count
+        keyless_count = (
+            count_env_box_tokens() + drill_tokens if drill_tokens is not None else None
+        )
         with self._lock:
             del_status = self._delete_protection_by_fixture.get((fixture.fixture_id, fixture.box_file_id))
         verdict_row = self.ledger.mark_verdict_computed(

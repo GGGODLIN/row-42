@@ -788,6 +788,16 @@ class Ticket04KeeperApiAndCliTests(unittest.TestCase):
         assert del_audit is not None
         self.assertEqual(del_audit["status"], "PROTECTED")
         self.assertEqual(del_audit["request_id"], "req_del_403")
+        # S7: delete_checks logs all 7 spec-required fields (run_id, op, method, path_template, http_status, request_id, attribution)
+        self.assertTrue(str(del_audit["run_id"]).startswith("del_"))
+        self.assertEqual(del_audit["op"], "delete_protection_probe")
+        self.assertEqual(del_audit["method"], "DELETE")
+        self.assertEqual(del_audit["path_template"], "/2.0/files/{file_id}")
+        self.assertEqual(del_audit["http_status"], 403)
+        self.assertEqual(del_audit["attribution"], "gateway_policy")
+        # S3: keyless_env_token_count sums both keeper and drill env checks
+        self.assertEqual(r_healthy_no_del["keyless_env_token_count"], 0)
+        self.assertEqual(priv["drill_observations"]["drill_env_token_count"], 0)
 
         # PY-09: worker.start() failure clears _in_flight, marks run failed, and returns 503
         with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError("thread limit")):

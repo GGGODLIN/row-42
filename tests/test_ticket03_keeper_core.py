@@ -240,8 +240,9 @@ class Ticket03ConcreteCapabilityTests(unittest.TestCase):
             self.assertEqual(upfail["error_stage"], "uploading")
 
             # Latest uploaded Box run must still point to run_owner_ok, NOT run_owner_upfail
-            self.assertEqual(ledger.get_latest_run()["run_id"], "run_owner_upfail")
-            self.assertEqual(ledger.get_latest_uploaded_box_run()["run_id"], "run_owner_ok")
+            snap = ledger.get_status_snapshot(include_pending=True)
+            self.assertEqual(snap["latest_run"]["run_id"], "run_owner_upfail")
+            self.assertEqual(snap["latest_uploaded_box_run"]["run_id"], "run_owner_ok")
         finally:
             ledger.close()
 
@@ -273,7 +274,7 @@ class Ticket03ConcreteCapabilityTests(unittest.TestCase):
             self.assertEqual(r2["error_stage"], "uploading")
             self.assertEqual(r2["upload_status"], "pending")
 
-            pending = restarted.list_pending_upload_reconciliations()
+            pending = restarted.get_status_snapshot(include_pending=True)["pending_upload_reconciliations"]
             self.assertEqual([row["run_id"] for row in pending], ["orphan_uploading"])
         finally:
             restarted.close()

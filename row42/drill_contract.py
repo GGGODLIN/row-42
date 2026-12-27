@@ -47,9 +47,10 @@ class DrillObservations:
     egress_probe_error: str
     policy_immutable_403: bool
     duration_ms: int
+    drill_env_token_count: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "schema_version": self.schema_version,
             "run_id": self.run_id,
             "integrity_ok": self.integrity_ok,
@@ -62,6 +63,9 @@ class DrillObservations:
             "policy_immutable_403": self.policy_immutable_403,
             "duration_ms": self.duration_ms,
         }
+        if self.drill_env_token_count is not None:
+            out["drill_env_token_count"] = self.drill_env_token_count
+        return out
 
 
 def _is_exact_int(value: Any) -> bool:
@@ -176,6 +180,13 @@ def parse_drill_response(
             else None
         )
 
+    drill_env_token_count: int | None = None
+    if "drill_env_token_count" in payload and payload["drill_env_token_count"] is not None:
+        raw_tok = payload["drill_env_token_count"]
+        if not _is_exact_int(raw_tok) or raw_tok < 0:
+            raise DrillContractError("drill_env_token_count must be non-negative int or null")
+        drill_env_token_count = raw_tok
+
     return DrillObservations(
         schema_version=schema_version,
         run_id=run_id,
@@ -188,4 +199,5 @@ def parse_drill_response(
         egress_probe_error=egress_probe_error,
         policy_immutable_403=policy_immutable_403,
         duration_ms=duration_ms,
+        drill_env_token_count=drill_env_token_count,
     )

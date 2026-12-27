@@ -9,24 +9,6 @@ const POLL_INTERVAL_MS = 120;
 const POLL_TIMEOUT_MS = 45000;
 const REQUEST_TIMEOUT_MS = 15000;
 
-const FIXTURE_DEFAULTS = [
-  {
-    fixture_id: "ghost_wal_cp",
-    label: "Ghost WAL Copy (cp app.db)",
-    description: "Copied during WAL mode: 8,192 B, integrity=ok, missing Row 42.",
-  },
-  {
-    fixture_id: "healthy_backup",
-    label: "Healthy Backup (.backup)",
-    description: "Online SQLite .backup: 8,192 B, integrity=ok, all 42 rows intact.",
-  },
-  {
-    fixture_id: "corrupt_truncated",
-    label: "Truncated Backup (Corrupt)",
-    description: "Truncated mid-transfer to 4,096 B: fails PRAGMA integrity_check.",
-  },
-];
-
 export function buildSeededReplayRun() {
   return {
     schema_version: 1,
@@ -71,7 +53,7 @@ export function canShowBoxReceiptLink(run, boxFolderUrl) {
   return run.upload_status === "uploaded" || run.upload_status === "reconciled_existing";
 }
 
-export function computeStepStates(lifecycleStatus, errorStage) {
+export function computeStepStates(lifecycleStatus, errorStage, drillReachability) {
   const states = ["idle", "idle", "idle", "idle", "idle"];
   if (!lifecycleStatus) {
     return states;
@@ -82,9 +64,13 @@ export function computeStepStates(lifecycleStatus, errorStage) {
   }
   if (lifecycleStatus === "drilling") {
     states[0] = "done";
-    states[1] = "done";
-    states[2] = "active";
-    states[3] = "active";
+    if (drillReachability?.health_ok === true) {
+      states[1] = "done";
+      states[2] = "active";
+      states[3] = "active";
+    } else {
+      states[1] = "active";
+    }
     return states;
   }
   if (lifecycleStatus === "verdict_computed" || lifecycleStatus === "uploading") {
@@ -94,10 +80,11 @@ export function computeStepStates(lifecycleStatus, errorStage) {
     return ["done", "done", "done", "done", "done"];
   }
   if (lifecycleStatus === "failed" || lifecycleStatus === "interrupted") {
+    const drillFailIdx = drillReachability?.health_ok === true ? 2 : 1;
     const stageIndex = {
       created: 0,
       downloading: 0,
-      drilling: 2,
+      drilling: drillFailIdx,
       uploading: 4,
     }[errorStage] ?? 4;
     for (let i = 0; i < states.length; i += 1) {
@@ -138,9 +125,7 @@ function createReceiptAnchor(href, testId, label) {
 }
 
 const state = {
-  fixtures: [...FIXTURE_DEFAULTS],
   selectedFixtureId: "ghost_wal_cp",
-  userSelectedFixture: false,
   activeRun: null,
   latestUploadedBoxRun: null,
   boxReceiptsFolderUrl: null,
@@ -148,6 +133,7 @@ const state = {
   drillLoading: false,
   drillLifecycle: null,
   drillErrorStage: null,
+  drillReachability: null,
   drillSeq: 0,
   drillAbortController: null,
   deleteCheckLoading: false,
@@ -218,45 +204,10 @@ function renderErrorBanner() {
 }
 
 function renderFixturePills() {
-  const existingButtons = new Map(
-    Array.from(dom.fixtureList.querySelectorAll("button[data-fixture-id]")).map((btn) => [
-      btn.dataset.fixtureId,
-      btn,
-    ])
-  );
-  const nextIds = new Set(state.fixtures.map((f) => f.fixture_id));
-  for (const [fid, btn] of existingButtons.entries()) {
-    if (!nextIds.has(fid)) {
-      btn.remove();
-      existingButtons.delete(fid);
-    }
-  }
-  for (const fixture of state.fixtures) {
-    const isSelected = fixture.fixture_id === state.selectedFixtureId;
-    let btn = existingButtons.get(fixture.fixture_id);
-    if (!btn) {
-      btn = document.createElement("button");
-      btn.type = "button";
-      btn.dataset.testid = `fixture-pill-${fixture.fixture_id}`;
-      btn.dataset.fixtureId = fixture.fixture_id;
-      const name = document.createElement("span");
-      name.className = "fixture-name";
-      const desc = document.createElement("span");
-      desc.className = "fixture-desc";
-      btn.append(name, desc);
-      dom.fixtureList.append(btn);
-    }
-    btn.classList.add("fixture-pill");
+  for (const btn of dom.fixtureList.querySelectorAll("button[data-fixture-id]")) {
+    const isSelected = btn.dataset.fixtureId === state.selectedFixtureId;
     btn.classList.toggle("is-selected", isSelected);
     btn.setAttribute("aria-pressed", isSelected ? "true" : "false");
-    const nameEl = btn.querySelector(".fixture-name");
-    const descEl = btn.querySelector(".fixture-desc");
-    if (nameEl) {
-      nameEl.textContent = fixture.label || fixture.fixture_id;
-    }
-    if (descEl) {
-      descEl.textContent = fixture.description || "";
-    }
   }
 }
 
@@ -385,7 +336,8 @@ function renderStepper(run) {
     ? state.drillLifecycle ?? "created"
     : state.drillLifecycle ?? (run.execution_mode === "SEEDED_REPLAY" ? null : run.lifecycle_status);
   const errStage = state.drillLoading ? null : state.drillErrorStage ?? run.error_stage;
-  const states = computeStepStates(lifecycle, errStage);
+  const reach = state.drillLifecycle !== null ? state.drillReachability : run.drill_reachability;
+  const states = computeStepStates(lifecycle, errStage, reach);
   dom.stepperItems.forEach((item, idx) => {
     item.dataset.state = states[idx] ?? "idle";
   });
@@ -441,7 +393,7 @@ function renderSecurityProofs(run) {
   if (run.egress_blocked === true) {
     dom.egressProofStatus.dataset.state = "pass";
     dom.egressProofStatus.textContent = "EGRESS LOCKED";
-    dom.egressProbeValue.textContent = "Blocked (Could not resolve host)";
+    dom.egressProbeValue.textContent = "Blocked (outbound DNS/TCP denied)";
   } else if (run.egress_blocked === false) {
     dom.egressProofStatus.dataset.state = "fail";
     dom.egressProofStatus.textContent = "EGRESS OPEN";
@@ -460,12 +412,12 @@ function renderSecurityProofs(run) {
     dom.policyImmutableValue.textContent = "Run live drill to inspect";
   }
 
-  // 3. Keyless audit (green ONLY when a live run explicitly measured 0 raw tokens)
+  // 3. Keyless audit (green ONLY when a live run explicitly measured 0 raw tokens across keeper + drill)
   const tokenCount = run.keyless_env_token_count;
   if (tokenCount === 0 && run.execution_mode !== "SEEDED_REPLAY") {
     dom.keylessAuditStatus.dataset.state = "pass";
     dom.keylessAuditStatus.textContent = "0 RAW TOKENS";
-    dom.keylessTokenCount.textContent = "0 raw Box tokens in env";
+    dom.keylessTokenCount.textContent = "0 raw Box tokens in keeper & drill env";
   } else if (typeof tokenCount === "number" && tokenCount > 0) {
     dom.keylessAuditStatus.dataset.state = "fail";
     dom.keylessAuditStatus.textContent = `${tokenCount} ENV TOKENS`;
@@ -510,7 +462,6 @@ function render() {
 }
 
 function handleFixtureSelect(fixtureId) {
-  state.userSelectedFixture = true;
   state.selectedFixtureId = fixtureId;
 
   state.drillSeq += 1;
@@ -521,6 +472,7 @@ function handleFixtureSelect(fixtureId) {
   state.drillLoading = false;
   state.drillLifecycle = null;
   state.drillErrorStage = null;
+  state.drillReachability = null;
   state.errors.drill = null;
 
   state.deleteSeq += 1;
@@ -647,6 +599,7 @@ async function pollRunUntilTerminal(runId, mySeq, controller, { setLoading }) {
     if (pollRes.ok && run && typeof run === "object") {
       state.drillLifecycle = run.lifecycle_status;
       state.drillErrorStage = run.error_stage ?? null;
+      state.drillReachability = run.drill_reachability ?? null;
       if (TERMINAL_LIFECYCLES.has(run.lifecycle_status)) {
         state.activeRun = run;
         if (run.lifecycle_status === "failed" || run.lifecycle_status === "interrupted") {
@@ -684,6 +637,7 @@ async function runLiveDrill() {
   state.drillLoading = true;
   state.drillLifecycle = "created";
   state.drillErrorStage = null;
+  state.drillReachability = null;
   render();
 
   try {
@@ -874,10 +828,12 @@ async function init() {
 
     // Never overwrite a user-triggered drill that started while /status.json was in flight.
     if (state.drillSeq === initDrillSeq && !state.drillLoading) {
-      state.activeRun = status.latest_run ?? null;
       const latest = status.latest_run;
       if (latest && latest.run_id && !TERMINAL_LIFECYCLES.has(latest.lifecycle_status)) {
+        // Keep the latest verified live verdict above the fold while tracking the in-progress run in the stepper (S6).
+        state.activeRun = status.latest_uploaded_box_run ?? latest;
         state.drillLifecycle = latest.lifecycle_status;
+        state.drillReachability = latest.drill_reachability ?? null;
         render();
         const controller = new AbortController();
         state.drillAbortController = controller;
@@ -906,6 +862,7 @@ async function init() {
         }
         return;
       }
+      state.activeRun = latest ?? null;
     }
     render();
   } catch (_err) {

@@ -70,27 +70,9 @@ class Ticket05PublicDemoUiTests(unittest.TestCase):
 
         ref = FreshnessReference(42, 42, "2026-12-26")
         fixtures_cfg = {
-            "ghost_wal_cp": FixtureConfig(
-                "ghost_wal_cp",
-                "f_ghost",
-                ref,
-                label="Ghost WAL Copy (cp app.db)",
-                description="Copied during WAL mode: 8,192 B, integrity=ok, missing Row 42.",
-            ),
-            "healthy_backup": FixtureConfig(
-                "healthy_backup",
-                "f_healthy",
-                ref,
-                label="Healthy Backup (.backup)",
-                description="Online SQLite .backup: 8,192 B, integrity=ok, all 42 rows intact.",
-            ),
-            "corrupt_truncated": FixtureConfig(
-                "corrupt_truncated",
-                "f_corrupt",
-                ref,
-                label="Truncated Backup (Corrupt)",
-                description="Truncated mid-transfer to 4,096 B: fails PRAGMA integrity_check.",
-            ),
+            "ghost_wal_cp": FixtureConfig("ghost_wal_cp", "f_ghost", ref),
+            "healthy_backup": FixtureConfig("healthy_backup", "f_healthy", ref),
+            "corrupt_truncated": FixtureConfig("corrupt_truncated", "f_corrupt", ref),
         }
         keeper_cfg = KeeperConfig(
             host="127.0.0.1",
@@ -452,10 +434,13 @@ class Ticket05PublicDemoUiTests(unittest.TestCase):
         )
         self.assertIn("Rate limit", page5.get_by_test_id("error-banner").inner_text())
 
-        # JS-06 & JS-08: Non-terminal latest_run on init resumes read-only poll; Space keeps keyboard focus on pill
+        # JS-06 & JS-08 & S5 & S6: Non-terminal latest_run on init keeps prior verified verdict on hero
+        # while resuming read-only poll; Step 2 only marks done once health_ok=true; Space keeps focus
         env6 = self._start_stack()
         box6: _ProgrammableBoxGateway = env6["box"]  # type: ignore[assignment]
         app6 = env6["app"]
+        # Seed a verified uploaded Box receipt first (STALE_DATA_LOSS)
+        verified_prior = app6.run_drill_sync("ghost_wal_cp", "owner")  # type: ignore[attr-defined]
         gate6 = threading.Event()
         started6 = threading.Event()
         box6.download_gate = gate6
@@ -465,6 +450,25 @@ class Ticket05PublicDemoUiTests(unittest.TestCase):
         self.assertTrue(started6.wait(timeout=5.0))
         page6 = self._new_page()
         page6.goto(env6["url"], wait_until="domcontentloaded")  # type: ignore[arg-type]
+        # S6: Above-the-fold hero must show verified_prior STALE_DATA_LOSS (NOT INCONCLUSIVE) while new drill runs
+        page6.wait_for_function(
+            """(rid) => document.querySelector('[data-testid="latest-run-id"]')?.textContent === rid""",
+            arg=verified_prior["run_id"],
+            timeout=5000,
+        )
+        self.assertIn("STALE_DATA_LOSS", page6.get_by_test_id("verdict-status").inner_text())
+        # S5: Verify computeStepStates keeps Step 2 active while drilling before health_ok=true
+        step_states = page6.evaluate(
+            """async () => {
+                const mod = await import('/static/app.js');
+                return {
+                    preHealth: mod.computeStepStates('drilling', null, { dns_ok: true, tcp_ok: true, health_ok: false }),
+                    postHealth: mod.computeStepStates('drilling', null, { dns_ok: true, tcp_ok: true, health_ok: true }),
+                };
+            }"""
+        )
+        self.assertEqual(step_states["preHealth"], ["done", "active", "idle", "idle", "idle"])
+        self.assertEqual(step_states["postHealth"], ["done", "done", "active", "active", "idle"])
         # Release download -> passive visitor automatically polls GET /api/runs/<id> to terminal PASS (JS-06)
         gate6.set()
         page6.wait_for_function(

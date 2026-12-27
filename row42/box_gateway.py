@@ -130,15 +130,6 @@ def _attribute_response(status: int, headers: dict[str, str], body: bytes) -> st
     return "unknown"
 
 
-def _is_verifiable_gateway_denial(status: int, headers: dict[str, str], body: bytes) -> bool:
-    if status not in (403, 405):
-        return False
-    if any(k in headers for k in ("x-sprite-gateway", "x-sprites-gateway", "x-sprite-egress-error")):
-        return True
-    lower_body = body[:1024].decode("utf-8", errors="replace").lower()
-    return any(marker in lower_body for marker in GATEWAY_DENIAL_MARKERS)
-
-
 def _parse_retry_after(raw: str | None) -> float:
     if not raw:
         return 1.0
@@ -177,13 +168,11 @@ class BoxGatewayClient:
         timeout_seconds: float = 20.0,
         max_upload_budget_seconds: float = DEFAULT_UPLOAD_BUDGET_SECONDS,
         sleep_fn: Callable[[float], None] = time.sleep,
-        upload_path_template: str = "/upload/files/content",
     ) -> None:
         self._gateway_list_url = gateway_list_url
         self._timeout_seconds = timeout_seconds
         self._max_upload_budget_seconds = max_upload_budget_seconds
         self._sleep_fn = sleep_fn
-        self._upload_path_template = upload_path_template
         self._cached_base_url: str | None = None
 
     def _remaining_timeout(self, default_timeout: float, deadline: float | None) -> float:
@@ -255,11 +244,9 @@ class BoxGatewayClient:
                 GatewayTelemetry(None, None, "unknown"),
             ) from exc
 
-    def discover_box_base_url(
-        self, *, force_refresh: bool = False, deadline: float | None = None
-    ) -> str:
+    def discover_box_base_url(self, *, deadline: float | None = None) -> str:
         """Resolve the Box Connector gateway_base_url dynamically from Sprites gateway/list."""
-        if self._cached_base_url and not force_refresh:
+        if self._cached_base_url:
             return self._cached_base_url
 
         status, headers, raw = self._request(
@@ -390,14 +377,15 @@ class BoxGatewayClient:
             return DeleteCheckResult(status="UNVERIFIED", telemetry=exc.telemetry)
 
         req_id = _extract_request_id(headers)
-        if _is_verifiable_gateway_denial(status, headers, body):
+        attribution = _attribute_response(status, headers, body)
+        if status in (403, 405) and attribution == "gateway_policy":
             return DeleteCheckResult(
                 status="PROTECTED",
                 telemetry=GatewayTelemetry(status, req_id, "gateway_policy"),
             )
         return DeleteCheckResult(
             status="UNVERIFIED",
-            telemetry=GatewayTelemetry(status, req_id, _attribute_response(status, headers, body)),
+            telemetry=GatewayTelemetry(status, req_id, attribution),
         )
 
     def _reconcile_existing_receipt(
@@ -494,7 +482,7 @@ class BoxGatewayClient:
         started = time.monotonic()
         spent_sleep = 0.0
         base = self.discover_box_base_url(deadline=deadline)
-        upload_url = f"{base}{self._upload_path_template}"
+        upload_url = f"{base}/upload/files/content"
         multipart_body, content_type = _build_box_multipart(folder_id, filename, payload_bytes)
 
         for attempt in range(MAX_429_RETRIES + 1):
@@ -597,5 +585,3 @@ class BoxGatewayClient:
                 raise BoxGatewayError("box_upload_http_429", telemetry)
 
             raise BoxGatewayError(f"box_upload_http_{status}", telemetry)
-
-        raise BoxGatewayError("box_upload_retries_exhausted", GatewayTelemetry(429, None, "box_upstream"))

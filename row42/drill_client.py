@@ -6,6 +6,7 @@ import http.client
 import json
 import socket
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlparse
@@ -66,6 +67,7 @@ class DrillClient:
         payload: bytes,
         *,
         deadline: float | None = None,
+        on_health_ok: Callable[[dict[str, Any]], None] | None = None,
     ) -> DrillCallResult:
         reachability: dict[str, Any] = {
             "dns_ok": False,
@@ -122,6 +124,8 @@ class DrillClient:
             if not isinstance(health_doc, dict) or health_doc.get("status") != "ok":
                 raise DrillCallError("health", "unhealthy_payload", reachability)
             reachability["health_ok"] = True
+            if on_health_ok is not None:
+                on_health_ok(dict(reachability))
         except DrillCallError:
             raise
         except (OSError, http.client.HTTPException, UnicodeDecodeError, json.JSONDecodeError) as exc:

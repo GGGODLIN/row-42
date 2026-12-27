@@ -173,20 +173,18 @@ class RunsLedger:
                         delete_protection_status TEXT,
                         keyless_env_token_count INTEGER,
                         error_stage TEXT,
-                        error_detail TEXT,
-                        owner_pid INTEGER
+                        error_detail TEXT
                     )
                     """
                 )
-                existing_cols = {
-                    row["name"] for row in self._conn.execute("PRAGMA table_info(runs)").fetchall()
-                }
-                if "owner_pid" not in existing_cols:
-                    self._conn.execute("ALTER TABLE runs ADD COLUMN owner_pid INTEGER")
                 self._conn.execute(
                     """
                     CREATE TABLE IF NOT EXISTS delete_checks (
                         seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                        run_id TEXT,
+                        op TEXT,
+                        method TEXT,
+                        path_template TEXT,
                         fixture_id TEXT NOT NULL,
                         box_file_id TEXT NOT NULL,
                         status TEXT NOT NULL,
@@ -197,6 +195,13 @@ class RunsLedger:
                     )
                     """
                 )
+                del_cols = {
+                    row["name"]
+                    for row in self._conn.execute("PRAGMA table_info(delete_checks)").fetchall()
+                }
+                for col in ("run_id", "op", "method", "path_template"):
+                    if col not in del_cols:
+                        self._conn.execute(f"ALTER TABLE delete_checks ADD COLUMN {col} TEXT")
 
     @contextlib.contextmanager
     def _write_tx(self) -> Iterator[None]:
@@ -301,8 +306,8 @@ class RunsLedger:
                 INSERT INTO runs (
                     run_id, lifecycle_status, trigger_source, execution_mode, fixture_id,
                     box_file_id, captured_at, updated_at, stage_timings_json,
-                    gateway_summary_json, drill_reachability_json, upload_status, owner_pid
-                ) VALUES (?, 'created', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    gateway_summary_json, drill_reachability_json, upload_status
+                ) VALUES (?, 'created', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     run_id,
@@ -316,7 +321,6 @@ class RunsLedger:
                     json.dumps(empty_gw),
                     json.dumps(empty_reach),
                     upload_status,
-                    os.getpid(),
                 ),
             )
             return self._row_to_dict(self._require_row(run_id))  # type: ignore[return-value]
@@ -380,6 +384,18 @@ class RunsLedger:
             if cur.rowcount != 1:
                 raise InvalidTransitionError(f"concurrent transition rejected for {run_id} -> drilling")
             return self._row_to_dict(self._require_row(run_id))  # type: ignore[return-value]
+
+    def record_drill_health_ok(self, run_id: str, drill_reachability: dict[str, Any]) -> None:
+        """Persist confirmed /health reachability while run remains in drilling stage."""
+        with self._lock, self._write_tx():
+            self._conn.execute(
+                """
+                UPDATE runs
+                SET drill_reachability_json = ?, updated_at = ?
+                WHERE run_id = ? AND lifecycle_status = 'drilling'
+                """,
+                (json.dumps(drill_reachability), _utc_now_iso(), run_id),
+            )
 
     def mark_verdict_computed(
         self,
@@ -768,6 +784,10 @@ class RunsLedger:
     def record_delete_check(
         self,
         *,
+        run_id: str,
+        op: str,
+        method: str,
+        path_template: str,
         fixture_id: str,
         box_file_id: str,
         status: str,
@@ -780,12 +800,29 @@ class RunsLedger:
             self._conn.execute(
                 """
                 INSERT INTO delete_checks (
-                    fixture_id, box_file_id, status, http_status, request_id, attribution, checked_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    run_id, op, method, path_template, fixture_id, box_file_id,
+                    status, http_status, request_id, attribution, checked_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (fixture_id, box_file_id, status, http_status, request_id, attribution, now),
+                (
+                    run_id,
+                    op,
+                    method,
+                    path_template,
+                    fixture_id,
+                    box_file_id,
+                    status,
+                    http_status,
+                    request_id,
+                    attribution,
+                    now,
+                ),
             )
         return {
+            "run_id": run_id,
+            "op": op,
+            "method": method,
+            "path_template": path_template,
             "fixture_id": fixture_id,
             "box_file_id": box_file_id,
             "status": status,
@@ -803,7 +840,8 @@ class RunsLedger:
                 if fixture_id is not None and box_file_id is not None:
                     row = self._conn.execute(
                         """
-                        SELECT fixture_id, box_file_id, status, http_status, request_id, attribution, checked_at
+                        SELECT run_id, op, method, path_template, fixture_id, box_file_id,
+                               status, http_status, request_id, attribution, checked_at
                         FROM delete_checks
                         WHERE fixture_id = ? AND box_file_id = ?
                         ORDER BY seq DESC LIMIT 1
@@ -813,7 +851,8 @@ class RunsLedger:
                 else:
                     row = self._conn.execute(
                         """
-                        SELECT fixture_id, box_file_id, status, http_status, request_id, attribution, checked_at
+                        SELECT run_id, op, method, path_template, fixture_id, box_file_id,
+                               status, http_status, request_id, attribution, checked_at
                         FROM delete_checks
                         ORDER BY seq DESC LIMIT 1
                         """
@@ -830,19 +869,6 @@ class RunsLedger:
     def get_latest_run(self) -> dict[str, Any] | None:
         with self._lock:
             row = self._conn.execute("SELECT * FROM runs ORDER BY seq DESC LIMIT 1").fetchone()
-            return self._row_to_dict(row)
-
-    def get_latest_uploaded_box_run(self) -> dict[str, Any] | None:
-        with self._lock:
-            row = self._conn.execute(
-                """
-                SELECT * FROM runs
-                WHERE upload_status IN ('uploaded', 'reconciled_existing')
-                  AND receipt_filename IS NOT NULL
-                ORDER BY seq DESC
-                LIMIT 1
-                """
-            ).fetchone()
             return self._row_to_dict(row)
 
     def _query_schedule_summary(self, *, next_run_at: str | None = None) -> dict[str, str | None]:
@@ -868,12 +894,10 @@ class RunsLedger:
             "last_success_at": last_success_val,
         }
 
-    def get_schedule_summary(self, *, next_run_at: str | None = None) -> dict[str, str | None]:
-        with self._lock, self._read_tx():
-            return self._query_schedule_summary(next_run_at=next_run_at)
-
-    def get_status_snapshot(self, *, next_run_at: str | None = None) -> dict[str, Any]:
-        """Read latest_run, latest_uploaded_box_run, schedule, and pending reconciliations from one SQLite snapshot."""
+    def get_status_snapshot(
+        self, *, next_run_at: str | None = None, include_pending: bool = False
+    ) -> dict[str, Any]:
+        """Read latest_run, latest_uploaded_box_run, schedule, and optional pending reconciliations in one snapshot."""
         with self._lock, self._read_tx():
             latest = self._row_to_dict(
                 self._conn.execute("SELECT * FROM runs ORDER BY seq DESC LIMIT 1").fetchone()
@@ -890,33 +914,21 @@ class RunsLedger:
                 ).fetchone()
             )
             schedule = self._query_schedule_summary(next_run_at=next_run_at)
-            pending_rows = self._conn.execute(
-                """
-                SELECT * FROM runs
-                WHERE lifecycle_status = 'interrupted'
-                  AND error_stage = 'uploading'
-                  AND upload_status = 'pending'
-                ORDER BY seq ASC
-                """
-            ).fetchall()
+            pending: list[dict[str, Any]] = []
+            if include_pending:
+                pending_rows = self._conn.execute(
+                    """
+                    SELECT * FROM runs
+                    WHERE lifecycle_status = 'interrupted'
+                      AND error_stage = 'uploading'
+                      AND upload_status = 'pending'
+                    ORDER BY seq ASC
+                    """
+                ).fetchall()
+                pending = [self._row_to_dict(r) for r in pending_rows if r is not None]
             return {
                 "latest_run": latest,
                 "latest_uploaded_box_run": latest_uploaded,
                 "schedule": schedule,
-                "pending_upload_reconciliations": [
-                    self._row_to_dict(r) for r in pending_rows if r is not None
-                ],
+                "pending_upload_reconciliations": pending,
             }
-
-    def list_pending_upload_reconciliations(self) -> list[dict[str, Any]]:
-        with self._lock:
-            rows = self._conn.execute(
-                """
-                SELECT * FROM runs
-                WHERE lifecycle_status = 'interrupted'
-                  AND error_stage = 'uploading'
-                  AND upload_status = 'pending'
-                ORDER BY seq ASC
-                """
-            ).fetchall()
-            return [self._row_to_dict(r) for r in rows if r is not None]  # type: ignore[misc]

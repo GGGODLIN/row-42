@@ -25,6 +25,15 @@ SCHEMA_VERSION = 1
 MAX_TIMEOUT_SECONDS = 15.0
 MAX_ALLOWED_PAYLOAD_BYTES = 2 * 1024 * 1024
 RUN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+BOX_SECRET_KEY_RE = re.compile(
+    r"(?i)box.*(?:token|secret|key|oauth|credential|auth)|(?:token|secret|key|oauth|credential|auth).*box"
+)
+
+
+def _count_env_box_tokens() -> int:
+    return sum(
+        1 for k, v in os.environ.items() if BOX_SECRET_KEY_RE.search(k) and str(v).strip()
+    )
 
 
 @dataclass(frozen=True)
@@ -129,8 +138,10 @@ def _probe_policy_immutability(cmd: list[str] | None) -> bool:
     except (OSError, subprocess.SubprocessError):
         return False
     combined = f"{completed.stdout}\n{completed.stderr}".lower()
-    return completed.returncode != 0 and (
-        "403" in combined or "network_policy_read_only" in combined
+    return (
+        completed.returncode != 0
+        and "403" in combined
+        and "network_policy_read_only" in combined
     )
 
 
@@ -154,6 +165,7 @@ def _run_worker_cli(args: argparse.Namespace) -> int:
         "egress_blocked": egress_blocked,
         "egress_probe_error": egress_error,
         "policy_immutable_403": policy_immutable,
+        "drill_env_token_count": _count_env_box_tokens(),
         "duration_ms": duration_ms,
     }
     sys.stdout.write(json.dumps(result))
@@ -235,7 +247,6 @@ def _execute_isolated_drill(
         try:
             stdout_bytes, stderr_bytes = proc.communicate(timeout=config.timeout_seconds)
         except subprocess.TimeoutExpired:
-            _terminate_process_group(proc)
             return 504, {
                 "error": "DRILL_TIMEOUT",
                 "run_id": run_id,

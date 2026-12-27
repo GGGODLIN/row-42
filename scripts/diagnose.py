@@ -54,7 +54,7 @@ def main(argv: list[str] | None = None) -> int:
 
     ledger = RunsLedger(args.db, read_only=True)
     try:
-        snap = ledger.get_status_snapshot(next_run_at=args.next_run_at)
+        snap = ledger.get_status_snapshot(next_run_at=args.next_run_at, include_pending=True)
         latest_del = ledger.get_latest_delete_check()
     finally:
         ledger.close()
@@ -81,10 +81,11 @@ def main(argv: list[str] | None = None) -> int:
     print(f"pending_upload_reconciliations: {len(pending_reconcile)}")
     if latest_del is not None:
         print(
-            f"latest_delete_check: fixture={latest_del['fixture_id']} "
-            f"status={latest_del['status']} http_status={latest_del['http_status']} "
-            f"request_id={latest_del['request_id']} attribution={latest_del['attribution']} "
-            f"checked_at={latest_del['checked_at']}"
+            f"latest_delete_check: run_id={latest_del.get('run_id')} op={latest_del.get('op')} "
+            f"method={latest_del.get('method')} path_template={latest_del.get('path_template')} "
+            f"fixture={latest_del['fixture_id']} status={latest_del['status']} "
+            f"http_status={latest_del['http_status']} request_id={latest_del['request_id']} "
+            f"attribution={latest_del['attribution']} checked_at={latest_del['checked_at']}"
         )
 
     if latest is None:
