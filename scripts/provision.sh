@@ -93,6 +93,7 @@ flyctl sprites services register "$DRILL_SPRITE" drill-api --org "$FLY_ORG" \
   --port 8081 --protocol http --cwd "$REMOTE_APP_DIR" --restart always --state running \
   --description "Row 42 isolated no-net SQLite restore worker" \
   -- python3 -m row42.drill_server --host 0.0.0.0 --port 8081 --work-root /tmp/row42-drill
+flyctl sprites services restart "$DRILL_SPRITE" drill-api --org "$FLY_ORG" || true
 
 echo "[provision] 4/7 Ensuring internal service grant ($GRANT_ID: keeper -> drill-api)..."
 if flyctl sprites grants get "$GRANT_ID" --service drill-api --org "$FLY_ORG" >/dev/null 2>&1; then
@@ -143,6 +144,7 @@ flyctl sprites services register "$KEEPER_SPRITE" http --org "$FLY_ORG" \
   --port 8080 --protocol http --cwd "$REMOTE_APP_DIR" --restart always --state running \
   --description "Row 42 public demo UI and keeper HTTP API" \
   -- python3 -m row42.keeper_server --config "$REMOTE_DATA_DIR/deploy.json"
+flyctl sprites services restart "$KEEPER_SPRITE" http --org "$FLY_ORG" || true
 
 if [[ "$MAKE_PUBLIC" == "true" ]]; then
   flyctl sprites config update "$KEEPER_SPRITE" --org "$FLY_ORG" --url-auth public --yes
