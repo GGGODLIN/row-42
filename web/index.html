@@ -54,10 +54,6 @@
           </div>
         </div>
 
-        <p class="verdict-narrative" data-testid="verdict-narrative">
-          Copying an active SQLite WAL database passes file upload and PRAGMA integrity_check while silently dropping committed rows still in the WAL.
-        </p>
-
         <div class="triplet-grid" aria-label="Forensic comparison checks">
           <div class="triplet-card" data-testid="box-upload-card" data-state="pass">
             <div class="triplet-top">
@@ -88,11 +84,6 @@
         </div>
 
         <div class="verdict-footer">
-          <div class="timings-row" data-testid="stage-timings">
-            <span class="timing-chip">Download: <strong class="mono" data-testid="timing-download">—</strong></span>
-            <span class="timing-chip">Drill: <strong class="mono" data-testid="timing-drill">—</strong></span>
-            <span class="timing-chip">Total: <strong class="mono" data-testid="timing-total">—</strong></span>
-          </div>
           <div class="receipt-action-slot" data-testid="latest-receipt-slot"></div>
         </div>
 
@@ -118,25 +109,16 @@
 
         <div class="fixture-list" data-testid="fixture-list" role="radiogroup" aria-label="Synthetic SQLite backup fixtures">
           <button type="button" class="fixture-pill is-selected" data-testid="fixture-pill-ghost_wal_cp" data-fixture-id="ghost_wal_cp" aria-pressed="true">
-            <span class="fixture-pill-head">
-              <span class="fixture-name">Ghost WAL Copy (cp app.db)</span>
-              <span class="fixture-tag tag-warn">WAL Loss</span>
-            </span>
-            <span class="fixture-desc">8,192 B · integrity=ok · 41 rows (2026-09-28)</span>
+            <span class="fixture-name">Ghost WAL Copy (cp app.db)</span>
+            <span class="fixture-desc">Copied during WAL mode: 8,192 B, integrity=ok, missing Row 42.</span>
           </button>
           <button type="button" class="fixture-pill" data-testid="fixture-pill-healthy_backup" data-fixture-id="healthy_backup" aria-pressed="false">
-            <span class="fixture-pill-head">
-              <span class="fixture-name">Healthy Backup (.backup)</span>
-              <span class="fixture-tag tag-pass">Intact</span>
-            </span>
-            <span class="fixture-desc">8,192 B · integrity=ok · 42 rows (2026-12-26)</span>
+            <span class="fixture-name">Healthy Backup (.backup)</span>
+            <span class="fixture-desc">Online SQLite .backup: 8,192 B, integrity=ok, all 42 rows intact.</span>
           </button>
           <button type="button" class="fixture-pill" data-testid="fixture-pill-corrupt_truncated" data-fixture-id="corrupt_truncated" aria-pressed="false">
-            <span class="fixture-pill-head">
-              <span class="fixture-name">Truncated Backup (Corrupt)</span>
-              <span class="fixture-tag tag-fail">Corrupt</span>
-            </span>
-            <span class="fixture-desc">4,096 B · truncated mid-transfer · fails PRAGMA</span>
+            <span class="fixture-name">Truncated Backup (Corrupt)</span>
+            <span class="fixture-desc">Truncated mid-transfer to 4,096 B: fails PRAGMA integrity_check.</span>
           </button>
         </div>
 

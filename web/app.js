@@ -13,31 +13,18 @@ const FIXTURE_DEFAULTS = [
     fixture_id: "ghost_wal_cp",
     label: "Ghost WAL Copy (cp app.db)",
     description: "Copied during WAL mode: 8,192 B, integrity=ok, missing Row 42.",
-    tag: "WAL Loss",
-    tagClass: "tag-warn",
-    sizeLabel: "8,192 B",
   },
   {
     fixture_id: "healthy_backup",
     label: "Healthy Backup (.backup)",
     description: "Online SQLite .backup: 8,192 B, integrity=ok, all 42 rows intact.",
-    tag: "Intact",
-    tagClass: "tag-pass",
-    sizeLabel: "8,192 B",
   },
   {
     fixture_id: "corrupt_truncated",
     label: "Truncated Backup (Corrupt)",
     description: "Truncated mid-transfer to 4,096 B: fails PRAGMA integrity_check.",
-    tag: "Corrupt",
-    tagClass: "tag-fail",
-    sizeLabel: "4,096 B",
   },
 ];
-
-const FIXTURE_META_BY_ID = new Map(
-  FIXTURE_DEFAULTS.map((item) => [item.fixture_id, item])
-);
 
 export function buildSeededReplayRun() {
   return {
@@ -124,13 +111,6 @@ export function computeStepStates(lifecycleStatus, errorStage) {
   return states;
 }
 
-function formatMs(ms) {
-  if (typeof ms !== "number" || !Number.isFinite(ms)) {
-    return "—";
-  }
-  return `${ms} ms`;
-}
-
 function formatUploadBadge(run) {
   if (!run || run.execution_mode === "SEEDED_REPLAY") {
     return { text: "OFFLINE REPLAY PREVIEW", state: "seeded" };
@@ -143,27 +123,6 @@ function formatUploadBadge(run) {
     pending: { text: "UPLOAD PENDING", state: "pending" },
   };
   return map[run.upload_status] ?? { text: "NO RECEIPT UPLOAD", state: "seeded" };
-}
-
-function formatNarrative(run) {
-  if (!run) {
-    return "";
-  }
-  if (run.lifecycle_status === "completed_upload_failed") {
-    return `Isolated SQLite restore finished with verdict ${run.verdict ?? "INCONCLUSIVE"}, but Box receipt upload failed. Restore evidence is preserved separately from the last uploaded Box receipt.`;
-  }
-  if (run.verdict === "STALE_DATA_LOSS") {
-    const missing = run.missing_rows ?? 1;
-    const lag = run.lag_days ?? 0;
-    return `Silent WAL data loss caught: Box upload succeeded and PRAGMA integrity_check returned ok, yet ${missing} committed row${missing === 1 ? "" : "s"} (${lag} days of data) vanished because app.db was copied without checkpointing WAL.`;
-  }
-  if (run.verdict === "PASS") {
-    return `Restore verified end-to-end inside no-net drill: PRAGMA integrity_check passed and all ${run.row_count ?? 42} rows through ${run.newest_row_date ?? "2026-12-26"} match the freshness manifest.`;
-  }
-  if (run.verdict === "CORRUPT") {
-    return "Corrupt backup caught inside isolated no-net drill: PRAGMA integrity_check rejected the truncated SQLite file before any freshness query could trust it.";
-  }
-  return "Restore completed with inconclusive freshness metadata. Inspect /status.json for full telemetry.";
 }
 
 function createReceiptAnchor(href, testId, label) {
@@ -203,7 +162,6 @@ const dom = {
   latestRunId: document.querySelector('[data-testid="latest-run-id"]'),
   latestFixtureId: document.querySelector('[data-testid="latest-fixture-id"]'),
   latestCapturedAt: document.querySelector('[data-testid="latest-captured-at"]'),
-  verdictNarrative: document.querySelector('[data-testid="verdict-narrative"]'),
   boxUploadCard: document.querySelector('[data-testid="box-upload-card"]'),
   boxUploadMark: document.querySelector('[data-testid="box-upload-mark"]'),
   boxUploadValue: document.querySelector('[data-testid="box-upload-value"]'),
@@ -216,9 +174,6 @@ const dom = {
   freshnessMark: document.querySelector('[data-testid="freshness-mark"]'),
   freshnessValue: document.querySelector('[data-testid="freshness-value"]'),
   freshnessDetail: document.querySelector('[data-testid="freshness-detail"]'),
-  timingDownload: document.querySelector('[data-testid="timing-download"]'),
-  timingDrill: document.querySelector('[data-testid="timing-drill"]'),
-  timingTotal: document.querySelector('[data-testid="timing-total"]'),
   latestReceiptSlot: document.querySelector('[data-testid="latest-receipt-slot"]'),
   verifiedCard: document.querySelector('[data-testid="last-verified-box-receipt-card"]'),
   verifiedRunId: document.querySelector('[data-testid="verified-run-id"]'),
@@ -256,10 +211,6 @@ function renderErrorBanner() {
 function renderFixturePills() {
   dom.fixtureList.replaceChildren();
   for (const fixture of state.fixtures) {
-    const fallback = FIXTURE_META_BY_ID.get(fixture.fixture_id) ?? {
-      tag: "Fixture",
-      tagClass: "tag-warn",
-    };
     const isSelected = fixture.fixture_id === state.selectedFixtureId;
     const btn = document.createElement("button");
     btn.type = "button";
@@ -268,24 +219,15 @@ function renderFixturePills() {
     btn.dataset.fixtureId = fixture.fixture_id;
     btn.setAttribute("aria-pressed", isSelected ? "true" : "false");
 
-    const head = document.createElement("span");
-    head.className = "fixture-pill-head";
-
     const name = document.createElement("span");
     name.className = "fixture-name";
     name.textContent = fixture.label || fixture.fixture_id;
-
-    const tag = document.createElement("span");
-    tag.className = `fixture-tag ${fallback.tagClass}`;
-    tag.textContent = fallback.tag;
-
-    head.append(name, tag);
 
     const desc = document.createElement("span");
     desc.className = "fixture-desc";
     desc.textContent = fixture.description || "";
 
-    btn.append(head, desc);
+    btn.append(name, desc);
     btn.addEventListener("click", () => handleFixtureSelect(fixture.fixture_id));
     dom.fixtureList.append(btn);
   }
@@ -308,18 +250,15 @@ function renderVerdictHero(run) {
   dom.latestRunId.textContent = run.run_id ?? "seeded-preview";
   dom.latestFixtureId.textContent = run.fixture_id ?? "ghost_wal_cp";
   dom.latestCapturedAt.textContent = run.captured_at ?? "No live run recorded yet";
-  dom.verdictNarrative.textContent = formatNarrative(run);
 
   // 1. Box Upload card
-  const meta = FIXTURE_META_BY_ID.get(run.fixture_id);
-  const sizeText = meta?.sizeLabel ?? "Synthetic SQLite";
   const downloadFailed = run.lifecycle_status === "failed" && run.error_stage === "downloading";
   dom.boxUploadCard.dataset.state = downloadFailed ? "fail" : "pass";
   dom.boxUploadMark.textContent = downloadFailed ? "✗" : "✓";
   dom.boxUploadValue.textContent = downloadFailed ? "Download Failed" : "Present on Box";
   dom.boxUploadDetail.textContent = downloadFailed
     ? "Box Connector fetch failed"
-    : `${sizeText} · ${run.fixture_id ?? "ghost_wal_cp"}`;
+    : `Synthetic fixture · ${run.fixture_id ?? "ghost_wal_cp"}`;
 
   // 2. PRAGMA integrity_check card
   if (run.integrity_ok === true) {
@@ -366,11 +305,6 @@ function renderVerdictHero(run) {
     dom.freshnessValue.textContent = `${run.row_count ?? "—"} rows`;
     dom.freshnessDetail.textContent = "Freshness reference unavailable";
   }
-
-  const timings = run.stage_timings_ms ?? {};
-  dom.timingDownload.textContent = formatMs(timings.download_ms);
-  dom.timingDrill.textContent = formatMs(timings.drill_ms);
-  dom.timingTotal.textContent = formatMs(timings.total_ms);
 
   // Receipt link ONLY mounted when upload_status is uploaded/reconciled_existing and valid URL exists
   dom.latestReceiptSlot.replaceChildren();
@@ -547,17 +481,6 @@ async function fetchStatusPayload() {
   return res.json();
 }
 
-async function refreshStatusMetadataOnly() {
-  try {
-    const status = await fetchStatusPayload();
-    state.latestUploadedBoxRun = status.latest_uploaded_box_run ?? null;
-    state.boxReceiptsFolderUrl = status.box_receipts_folder_url ?? null;
-    state.schedule = status.schedule ?? null;
-  } catch (_err) {
-    // Non-fatal metadata refresh failure; keep current rendered run intact.
-  }
-}
-
 async function runLiveDrill() {
   if (state.drillLoading) {
     return;
@@ -622,10 +545,6 @@ async function runLiveDrill() {
           state.activeRun = run;
           if (run.lifecycle_status === "failed" || run.lifecycle_status === "interrupted") {
             state.errorMessage = `Restore drill ${run.lifecycle_status} during ${run.error_stage ?? "execution"}. Inspect /status.json or retry.`;
-          }
-          await refreshStatusMetadataOnly();
-          if (mySeq !== state.drillSeq) {
-            return;
           }
           state.drillLoading = false;
           render();
