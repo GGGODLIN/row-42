@@ -348,7 +348,7 @@ def main(argv: list[str] | None = None) -> int:
         return _run_worker_cli(args)
 
     policy_cmd = (
-        ["sprite-env", "network-policy", "delete"]
+        ["sprite-env", "policy", "network", "delete"]
         if shutil.which("sprite-env")
         else None
     )
