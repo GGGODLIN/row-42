@@ -38,6 +38,42 @@ Every live run above recorded:
 - `policy_immutable_403: true` (`sprite-env policy network delete` inside `row42-drill` refused with `403 network_policy_read_only`)
 - Live `POST /api/delete-check` returned `delete_protection_status: "PROTECTED"` (`DELETE /2.0/files/{id}` through Box Connector refused with `HTTP 403 {"error":"endpoint is not supported by the Box connector"}`, audited in SQLite `delete_checks` with `request_id` and `attribution: "gateway_policy"`).
 
+### Verbatim Live Production Evidence (`GET https://row42-keeper-canis.sprites.app/status.json`)
+
+```json
+{
+  "run_id": "run_d46d928deae8",
+  "fixture_id": "ghost_wal_cp",
+  "execution_mode": "LIVE_BOX_RECEIPT_UPLOADED",
+  "captured_at": "2026-12-27T08:33:51Z",
+  "integrity_ok": true,
+  "row_count": 41,
+  "expected_row_count": 42,
+  "newest_row_date": "2026-09-28",
+  "expected_newest_date": "2026-12-26",
+  "missing_rows": 1,
+  "lag_days": 89,
+  "verdict": "STALE_DATA_LOSS",
+  "upload_status": "uploaded",
+  "receipt_filename": "receipt-run_d46d928deae8.json",
+  "egress_blocked": true,
+  "policy_immutable_403": true,
+  "keyless_env_token_count": 0,
+  "stage_timings_ms": { "download_ms": 706, "drill_ms": 1088, "upload_ms": 878, "total_ms": 2679 },
+  "gateway_summary": { "http_status": 201, "attribution": "box_upstream" },
+  "drill_reachability": { "dns_ok": true, "tcp_ok": true, "health_ok": true, "connect_ms": 0 }
+}
+```
+
+And the exact 3-fixture comparison reproduced locally in `<2s` (`python3 scripts/repro_local.py`):
+
+```text
+=== Row 42 Local SQLite WAL Restore Reproduction ===
+- ghost_wal_cp       |  8192 B | integrity_ok=True  | rows=  41/42 | newest=2026-09-28 | lag_days=  89 | verdict=STALE_DATA_LOSS
+- healthy_backup     |  8192 B | integrity_ok=True  | rows=  42/42 | newest=2026-12-26 | lag_days=   0 | verdict=PASS
+- corrupt_truncated  |  4096 B | integrity_ok=False | rows=None/42 | newest=      None | lag_days=None | verdict=CORRUPT
+```
+
 ---
 
 ## Live Walkthrough Screenshots
