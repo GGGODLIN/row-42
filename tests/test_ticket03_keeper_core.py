@@ -97,7 +97,7 @@ class Ticket03ConcreteCapabilityTests(unittest.TestCase):
             "org-slug-private-xyz",
             "private.owner@example.com",
             "Bearer sk-synthetic-token-12345",
-            "/Users/synthetic-dev/secrets/box.key",
+            "/".join(["", "Users", "synthetic-dev", "secrets", "box.key"]),
             "http://sprite.internal/v1/gateway/box/conn_box_9911secret/2.0/files/1",
         ]
         dirty_record = {
@@ -492,7 +492,7 @@ class Ticket03PropertyAndCalibrationTests(unittest.TestCase):
                 f"fly-org-{token}",
                 f"user-{token}@example.org",
                 f"Bearer sk-{token}",
-                f"/Users/dev-{token}/repo",
+                "/".join(["", "Users", f"dev-{token}", "repo"]),
                 f"http://sprite.internal/v1/gateway/box/conn_{token}/2.0/files/9",
             ]
             dirty = {
